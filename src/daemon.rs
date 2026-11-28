@@ -1006,9 +1006,8 @@ fn remove_checked_stale_lock(_path: &Path, _scanned: &std::fs::Metadata) -> Resu
 /// 6h on 2026-10-05 with zero journal trace. The sweep now also runs
 /// every pulse; the floor keeps a fuser blind spot (root holder,
 /// pid namespace) or a create→scan race from yanking a live lock.
-/// 120s is >10x any observed legitimate hold (git add/commit hold
-/// the lock for milliseconds to seconds) and bounds the worst
-/// self-heal to ~2 min against the observed 6h stall.
+/// The age only controls when the janitor checks liveness. Epochs can
+/// legitimately retain an index lock past this floor.
 const STALE_INDEX_LOCK_AGE_SECS: u64 = 120;
 
 /// Remove stale index locks from the discovered checkouts. The checker is
@@ -1017,7 +1016,8 @@ const STALE_INDEX_LOCK_AGE_SECS: u64 = 120;
 ///
 /// Called at startup AND once per scheduler pulse (the per-cycle call
 /// is what heals mid-session stalls). Locks younger than
-/// STALE_INDEX_LOCK_AGE_SECS are retained without consulting fuser;
+/// STALE_INDEX_LOCK_AGE_SECS are retained without consulting fuser.
+/// A negative result still requires the file ownership and identity checks.
 /// an unmeasurable mtime proceeds to the fuser verdict (which itself
 /// fails closed), since a skewed clock must not pin a repo forever.
 fn remove_stale_index_locks<F>(repo_set: &BTreeSet<PathBuf>, fuser_check: F) -> u64
@@ -3226,6 +3226,51 @@ mod tests {
         for lock in &locks {
             assert!(!lock.exists(), "{} survived the sweep", lock.display());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_stale_lock_sweep_retains_owned_index_when_fuser_misses_it() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let gitdir = temp.path().join(".git");
+        std::fs::create_dir(&gitdir).unwrap();
+        let owner = crate::git::IndexLock::acquire(temp.path()).unwrap();
+        let path = gitdir.join("index.lock");
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+        let repos = BTreeSet::from([temp.path().to_path_buf()]);
+
+        assert_eq!(remove_stale_index_locks(&repos, |_| Ok(false)), 0);
+        assert!(owner.is_owned());
+        drop(owner);
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_stale_lock_sweep_retains_path_replaced_during_fuser_scan() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let gitdir = temp.path().join(".git");
+        std::fs::create_dir(&gitdir).unwrap();
+        let path = gitdir.join("index.lock");
+        std::fs::write(&path, b"old").unwrap();
+        let original = std::fs::File::open(&path).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        original.set_modified(old).unwrap();
+        let repos = BTreeSet::from([temp.path().to_path_buf()]);
+
+        let removed = remove_stale_index_locks(&repos, |scanned| {
+            assert_eq!(scanned, path);
+            std::fs::remove_file(scanned)?;
+            std::fs::write(scanned, b"replacement")?;
+            std::fs::File::open(scanned)?.set_modified(old)?;
+            Ok(false)
+        });
+
+        assert_eq!(removed, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
     }
 
     /// Safety controls must hold for the new candidates too: a fresh ref lock
