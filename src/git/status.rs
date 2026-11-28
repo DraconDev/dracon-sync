@@ -89,7 +89,15 @@ impl IndexLock {
                 .write(true)
                 .create_new(true)
                 .open(&path)?;
-            Ok(Self { path, file })
+            let lock = Self { path, file };
+            // Git's create-new protocol excludes other writers. The advisory
+            // lock also lets the daemon's janitor recognize this owner when
+            // fuser cannot see the open descriptor.
+            lock.file.try_lock().map_err(std::io::Error::other)?;
+            if !lock.is_owned() {
+                return Err(std::io::Error::other("index lock replaced during acquisition"));
+            }
+            Ok(lock)
         }
         #[cfg(not(unix))]
         {

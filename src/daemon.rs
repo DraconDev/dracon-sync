@@ -961,6 +961,42 @@ fn fuser_lock_is_in_use(lock: &Path) -> Result<bool> {
     crate::git::fuser_path_in_use(lock)
 }
 
+#[cfg(unix)]
+fn remove_checked_stale_lock(path: &Path, scanned: &std::fs::Metadata) -> Result<bool> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    // Open after fuser so its scan never counts the janitor as a user.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let matches_scan = |metadata: &std::fs::Metadata| {
+        metadata.is_file()
+            && metadata.dev() == scanned.dev()
+            && metadata.ino() == scanned.ino()
+            && metadata.ctime() == scanned.ctime()
+            && metadata.ctime_nsec() == scanned.ctime_nsec()
+    };
+    if !matches_scan(&file.metadata()?) {
+        return Ok(false);
+    }
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    if !matches_scan(&std::fs::symlink_metadata(path)?) {
+        return Ok(false);
+    }
+    std::fs::remove_file(path)?;
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn remove_checked_stale_lock(_path: &Path, _scanned: &std::fs::Metadata) -> Result<bool> {
+    Ok(false)
+}
+
 /// Minimum lock age before the index-lock sweeps may remove a
 /// fuser-clean lock.
 ///
@@ -991,9 +1027,12 @@ where
     let mut locks_removed = 0u64;
     for repo in repo_set {
         for lock in stale_lock_candidates(repo) {
-            if lock.exists() {
-                let age_secs = std::fs::metadata(&lock)
-                    .and_then(|m| m.modified())
+            if let Ok(scanned) = std::fs::symlink_metadata(&lock) {
+                if !scanned.is_file() {
+                    continue;
+                }
+                let age_secs = scanned
+                    .modified()
                     .ok()
                     .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
                     .map(|d| d.as_secs());
@@ -1014,23 +1053,27 @@ where
                     repo.display()
                 );
                 match fuser_check(&lock) {
-                    Ok(false) => {
-                        if let Err(e) = std::fs::remove_file(&lock) {
+                    Ok(false) => match remove_checked_stale_lock(&lock, &scanned) {
+                        Ok(true) => {
                             eprintln!(
-                                "⚠️ index.lock sweep: failed to remove {}: {}",
+                                "🧹 index.lock sweep: removed stale lock {} in {} (fuser-clean, age over {}s)",
                                 lock.display(),
-                                e
+                                repo.display(),
+                                STALE_INDEX_LOCK_AGE_SECS
                             );
-                        } else {
-                            eprintln!(
-                            "🧹 index.lock sweep: removed stale lock {} in {} (fuser-clean, age over {}s)",
-                            lock.display(),
-                            repo.display(),
-                            STALE_INDEX_LOCK_AGE_SECS
-                        );
                             locks_removed += 1;
                         }
-                    }
+                        Ok(false) => veprintln!(
+                            1,
+                            "⏳ index.lock sweep: retaining {} because it is owned or changed",
+                            lock.display()
+                        ),
+                        Err(error) => eprintln!(
+                            "⚠️ index.lock sweep: could not verify or remove {}: {}",
+                            lock.display(),
+                            error
+                        ),
+                    },
                     Ok(true) => {
                         eprintln!(
                             "⏳ index.lock sweep: retaining {} because fuser reports it is in use",
