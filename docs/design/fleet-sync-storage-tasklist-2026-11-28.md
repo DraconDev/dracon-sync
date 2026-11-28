@@ -10,6 +10,7 @@
   - Loaded the tested cleanup build after the live push units cleared and verified the running executable's SHA-256. The first post-reload inventory showed 37 clean, four active, and zero pending items, warnings, concerns, or inspection failures.
   - The platform lock sweeper later removed an index lock while an epoch still owned it. The epoch deferred the commit and retained the changes. The follow-up patch puts a kernel advisory lock on daemon-owned index locks and requires the sweeper to recheck the file after `fuser`. Focused tests cover a missed owner and a lock replaced during the scan.
   - The Platform fix passed the serial workspace suite, strict workspace Clippy, the release build, and dependency policy checks. The daemon loaded the verified artifact at 23:08 after the active push units cleared.
+  - GitHub advertised the six-commit browser publication at 23:13. The follow-up dashboard showed 38 clean, three active, and zero pending items, warnings, concerns, or inspection failures. Writer and Platform had no commits ahead. Browser was processing two commits created after the verified publication.
 
 ## Local storage
 
