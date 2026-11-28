@@ -1,28 +1,13 @@
 #!/usr/bin/env python3
-"""Verified epoch-spool reclaim (operator maintenance; run under `dracon-sync maintenance --`).
+"""Inventory object presence in retained packs for historical comparisons.
 
-The daemon's lossless reclaim is currently UNQUALIFIED
-(`LOSSLESS_RECLAIM_QUALIFIED = false` in src/git/epoch_spool.rs) and
-`repair spools --apply` correctly preserves everything. This script is the
-operator-approved maintenance path instead:
-
-  1. Enumerate auditable spools: <gitdir>/dracon-staging-* in the given repos.
-  2. Prove duplication: every object in each spool's retained packs must
-     already exist in the main object store (`git cat-file --batch-all-objects`).
-  3. Bundle-first: any spool whose pack holds objects MISSING from the main
-     store has that pack copied (and integrity-verified) into the backup dir
-     with a JSON manifest before anything is deleted.
-  4. Delete only spools proven fully duplicated (or whose missing objects are
-     now bundled). Skips marker files `preserve-rejected` / `original-index`
-     (the daemon's protected() set) unconditionally.
-
-Dry-run by default. `--apply` + `--backup-dir` required for deletion.
-Intended use: `dracon-sync maintenance -- python3 scripts/spool-reclaim-verified.py --repo ... --apply --backup-dir ...`
+Object presence can include dangling objects and alternates. This diagnostic
+does not establish ownership, durable retention, or index recovery.
+Use `dracon-sync repair spools --repo PATH` to preview publication proofs.
 """
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -61,12 +46,16 @@ def pack_objects(repo: str, pack: str) -> list[str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--repo", required=True, help="watched repo worktree")
-    ap.add_argument("--apply", action="store_true", help="actually delete (default: dry-run)")
-    ap.add_argument("--backup-dir", default="", help="required with --apply")
+    ap.add_argument("--apply", action="store_true", help="retired; returns an error")
+    ap.add_argument("--backup-dir", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
-    if args.apply and not args.backup_dir:
-        print("error: --apply requires --backup-dir", file=sys.stderr)
+    if args.apply:
+        print(
+            "error: this diagnostic cannot establish safe removal; "
+            "preview the publication proof with dracon-sync repair spools --repo PATH",
+            file=sys.stderr,
+        )
         return 2
 
     gitdir = subprocess.run(
@@ -85,9 +74,6 @@ def main() -> int:
 
     report = {"repo": args.repo, "started": time.time(), "deletable": 0, "bundled": 0,
               "skipped": 0, "missing_objects": 0, "bytes_freed": 0}
-
-    if args.apply:
-        os.makedirs(args.backup_dir, exist_ok=True)
 
     for name in spools:
         spool = os.path.join(gitdir, name)
@@ -117,36 +103,12 @@ def main() -> int:
         if missing is None:
             continue
         if missing:
-            if not args.apply:
-                print(f"  BUNDLE {name}: {len(missing)} object(s) missing from main store")
-                report["bundled"] += 1
-                report["missing_objects"] += len(missing)
-                continue
-            dest = os.path.join(args.backup_dir, name)
-            os.makedirs(dest, exist_ok=True)
-            with open(os.path.join(dest, "manifest.json"), "w") as fh:
-                json.dump({"spool": name, "missing": sorted(missing),
-                           "packs": [os.path.basename(p) for p in packs]}, fh)
-            for pack in packs:
-                shutil.copy2(pack, os.path.join(dest, os.path.basename(pack)))
-            for pack in packs:
-                copied = os.path.join(dest, os.path.basename(pack))
-                if pack_objects(args.repo, copied) == [] and os.path.getsize(copied) == 0:
-                    print(f"  SKIP  {name}: bundled pack unreadable after copy")
-                    report["skipped"] += 1
-                    missing = None
-                    break
-            if missing is None:
-                continue
-            print(f"  BUNDLE {name}: {len(missing)} object(s) bundled to {dest}")
+            print(f"  MISSING {name}: {len(missing)} object(s) missing from main store")
+            # Preserve the historical preview field for comparisons.
             report["bundled"] += 1
             report["missing_objects"] += len(missing)
         else:
-            print(f"  DELETE {name}: fully duplicated ({size} bytes)")
-        if args.apply:
-            shutil.rmtree(spool)
-            report["deletable"] += 1
-            report["bytes_freed"] += size
+            print(f"  PRESENT {name}: retained objects readable in main store ({size} bytes)")
 
     print(json.dumps(report, indent=2))
     return 0
