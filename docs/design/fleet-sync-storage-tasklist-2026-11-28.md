@@ -7,6 +7,7 @@
 - [x] Restore the two TabMon browser test suites in the publication sandbox. The suites passed in the live gate and GitHub received the fix.
 - [ ] Verify the fleet reaches zero outstanding work after producers settle. Track publication admission, hook execution, and memory holds when a repo stays active for several minutes.
   - A live check matched GitHub `main` to local `HEAD` for writer, browser, platform, and `.dracon`. A subsequent inventory showed 38 clean, three active, and no pending items, warnings, concerns, or inspection failures. Continue checking for sustained queues and freezes.
+  - Loaded the tested cleanup build after the live push units cleared and verified the running executable's SHA-256. The first post-reload inventory showed 37 clean, four active, and zero pending items, warnings, concerns, or inspection failures.
 
 ## Local storage
 
@@ -18,6 +19,7 @@
   - A scratch repository using hardlinked private archive objects and a 19.8 MiB supplemental pack reconstructed the sampled index tree and verified both producer endpoints, including 988,623 required objects. Its exact metadata copy took 34.8 MiB. The first sample therefore adds about 20 MiB even if its source could be removed. Measure incremental cost across multiple spools before qualifying deletion.
   - A further eight fenced writer spools occupied 273.8 MiB. All eight indexes and the endpoint closure were restored in a repository with no live Git object dependency. Compressed records took 53.7 MiB and the batch supplement took 25.3 MiB. The estimate is 194.8 MiB in savings against the already prepared baseline, or roughly 175 MiB after charging the first supplemental pack to the batch. This excludes scratch copies and is a recovery experiment. The original spools remain.
   - The isolated batch store passed strict Git object and connectivity checks. Its checksummed receipt binds the eight compressed archives to their reconstructed index trees. Private refs also retain 96 objects named by the original packs.
+  - A fresh read-only inventory found 1,978 spools totaling 18.69 GiB across the 41 inspected repos. Writer alone held 13.93 GiB, including 6.82 GiB in 213 spools that passed the preliminary ownership check. Those candidates still require the full recovery proof.
 - [ ] Repeat the fleet health check after recovery. Preserve spools whose ownership or contents cannot be proved.
 
 ## Git LFS
@@ -27,7 +29,10 @@
 - [ ] Publish the verified video files through the existing GitHub LFS endpoint after approval of the exact files, then confirm retrieval from a fresh cache.
   - Separately verified all seven LFS objects already on video’s published `main` by fetching into an empty cache and comparing each payload with its pointer SHA-256.
   - Prepared a fast-forward candidate from the audited published tip. Its diff contains the exact 11 pointer replacements and their path-specific attributes. All 11 cached payloads matched their reviewed size and SHA-256.
-- [ ] Prepare forward-only LFS intake for writer's generated book EPUBs and covers. The seven-day audit found about 2.1 GiB of ordinary EPUB and JPEG blob churn.
+  - Refreshed the candidate after video `main` advanced. The same 11 paths, Git blobs, and payload hashes verified against the new parent.
+- [x] Prepare a forward-only LFS pilot for writer's generated book EPUBs and covers. The seven-day audit found about 2.1 GiB of ordinary EPUB and JPEG blob churn.
   - The broad rules match 4,481 paths and 4.03 GiB of distinct blobs at the audited published tip. A scratch pilot narrowed this to one EPUB and one cover, 698,371 bytes total, with exact paths and SHA-256 hashes recorded for review.
-- [ ] Prepare browser design evidence PNGs for forward-only LFS intake after writer. The seven-day audit found about 733 MiB of ordinary PNG blob churn, with Adblock Pro design evidence the most frequently changed group.
+  - Prepared a local fast-forward commit from the observed GitHub tip. Both pilot paths still held the reviewed Git blobs.
+- [x] Prepare a forward-only browser design-evidence PNG pilot after writer. The seven-day audit found about 733 MiB of ordinary PNG blob churn, with Adblock Pro design evidence the most frequently changed group.
   - The first scoped rule matches 38 paths and 8.69 MiB at the audited published tip. A scratch pilot verified one 104,833-byte PNG and recorded its exact path and hash.
+  - The published screenshot changed after the first pilot. The refreshed local candidate converts the same path, and Git LFS restored all 71,749 bytes of the new published blob exactly.
