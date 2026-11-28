@@ -8,6 +8,7 @@
 - [ ] Verify the fleet reaches zero outstanding work after producers settle. Track publication admission, hook execution, and memory holds when a repo stays active for several minutes.
   - A live check matched GitHub `main` to local `HEAD` for writer, browser, platform, and `.dracon`. A subsequent inventory showed 38 clean, three active, and no pending items, warnings, concerns, or inspection failures. Continue checking for sustained queues and freezes.
   - Loaded the tested cleanup build after the live push units cleared and verified the running executable's SHA-256. The first post-reload inventory showed 37 clean, four active, and zero pending items, warnings, concerns, or inspection failures.
+  - The platform lock sweeper later removed an index lock while an epoch still owned it. The epoch deferred the commit and retained the changes. The follow-up patch puts a kernel advisory lock on daemon-owned index locks and requires the sweeper to recheck the file after `fuser`. Focused tests cover a missed owner and a lock replaced during the scan.
 
 ## Local storage
 
