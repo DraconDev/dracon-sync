@@ -1018,7 +1018,7 @@ const STALE_INDEX_LOCK_AGE_SECS: u64 = 120;
 /// is what heals mid-session stalls). Locks younger than
 /// STALE_INDEX_LOCK_AGE_SECS are retained without consulting fuser.
 /// A negative result still requires the file ownership and identity checks.
-/// an unmeasurable mtime proceeds to the fuser verdict (which itself
+/// An unmeasurable mtime proceeds to the fuser verdict (which itself
 /// fails closed), since a skewed clock must not pin a repo forever.
 fn remove_stale_index_locks<F>(repo_set: &BTreeSet<PathBuf>, fuser_check: F) -> u64
 where

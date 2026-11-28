@@ -95,7 +95,9 @@ impl IndexLock {
             // fuser cannot see the open descriptor.
             lock.file.try_lock().map_err(std::io::Error::other)?;
             if !lock.is_owned() {
-                return Err(std::io::Error::other("index lock replaced during acquisition"));
+                return Err(std::io::Error::other(
+                    "index lock replaced during acquisition",
+                ));
             }
             Ok(lock)
         }
