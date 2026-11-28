@@ -95,7 +95,11 @@ def mutate_ownership(text):
 def mutate_endpoint_roots(text):
     return replace_once(
         text,
-        'if !entry.file_name().as_encoded_bytes().starts_with(b"producer-io-") {',
+        'if !entry\n'
+        '            .file_name()\n'
+        '            .as_encoded_bytes()\n'
+        '            .starts_with(b"producer-io-")\n'
+        '        {',
         'if true { // MUTATION: archive endpoint bytes without following object IDs.',
     )
 
