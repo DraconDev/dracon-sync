@@ -31,6 +31,13 @@
 # A fixed resident-memory threshold is not used.
 
 CGROUP_ROOT="${MEMORY_GUARD_CGROUP_ROOT:-/sys/fs/cgroup}"
+PROC_ROOT="${MEMORY_GUARD_PROC_ROOT:-/proc}"
+STATE_DIR="${MEMORY_GUARD_STATE_DIR:-$HOME/.local/state/dracon-memory-guard}"
+STATE_FILE="${MEMORY_GUARD_STATE_FILE:-$STATE_DIR/state}"
+MARKER="${MEMORY_GUARD_MARKER:-$HOME/.dracon/dracon-sync.freeze}"
+ALTERNATE_MARKER="${MEMORY_GUARD_ALTERNATE_MARKER:-$HOME/.dracon/freeze/dracon-sync}"
+SYNC_BIN="${MEMORY_GUARD_SYNC_BIN:-$HOME/.local/bin/dracon-sync}"
+KWIN_UNIT="${MEMORY_GUARD_KWIN_UNIT:-plasma-kwin_x11.service}"
 RECOVERY_HELPER="${MEMORY_GUARD_RECOVERY_HELPER:-$HOME/.dracon/scripts/recover-sync-memory.py}"
 RECOVER_AFTER_SECS="${MEMORY_GUARD_RECOVER_AFTER_SECS:-120}"
 RECOVERY_COOLDOWN_SECS="${MEMORY_GUARD_RECOVERY_COOLDOWN_SECS:-1800}"
