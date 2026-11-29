@@ -114,6 +114,29 @@ esac
             self.tick()
         self.assertEqual(self.actions(), [])
 
+    def test_local_memory_high_stall_recovers_even_with_host_headroom(self):
+        self.metrics(900, psi=0, free=450000)
+        self.env["MEMORY_GUARD_FREEZE_STREAK"] = "2"
+        (self.cg / "memory.pressure").write_text("full avg10=42.00 avg60=0 avg300=0\n")
+        (self.cg / "memory.high").write_text("1073741824\n")
+        current = self.cg / "memory.current"
+        current.write_text("1000000000\n")
+        self.tick()
+        self.assertEqual(self.actions(), [])
+        current.write_text("1120000000\n")
+        self.tick()
+        self.assertEqual(self.actions(), [])
+        self.assertIn("at memory.high", self.tick())
+        self.tick()
+        self.assertEqual(self.actions(), ["pause", "recover"])
+        self.metrics(100, psi=50, free=450000)
+        current.write_text("108000000\n")
+        (self.cg / "memory.pressure").write_text("full avg10=0.00 avg60=0 avg300=0\n")
+        for _ in range(3):
+            self.tick()
+        self.assertEqual(self.actions(), ["pause", "recover", "resume"])
+        self.assertFalse(self.marker.exists())
+
     def test_alternate_manual_marker_blocks_automatic_restart_and_resume(self):
         self.tick()
         alternate = self.root / ".dracon/freeze/dracon-sync"

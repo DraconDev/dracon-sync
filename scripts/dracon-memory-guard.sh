@@ -20,8 +20,8 @@
 # WHAT IT DOES
 #   1. Every 30s: sample reclaimable headroom, PSI memory (full avg10) and
 #      swap-in velocity from /proc.
-#   2. FREEZE  -- when the host is heading into swap thrash AND the sync
-#      daemon is a material part of it, pause the sync daemon
+#   2. FREEZE  -- when sync materially contributes to host pressure or
+#      sustained stalls at its own memory.high limit, pause the sync daemon
 #      (dracon-sync pause -> ~/.dracon/dracon-sync.freeze). Requires the
 #      condition on two consecutive checks so a transient spike cannot freeze
 #      sync on its own, and requires the footprint gate below so host pressure
@@ -156,7 +156,25 @@ HEADROOM_KB=$(awk '
     $1=="SReclaimable:"{r=$2} END{print f+b+c+r}' "$PROC_ROOT/meminfo")
 HEADROOM_PCT=$((HEADROOM_KB * 100 / TOTAL_KB))
 
-PSI_FULL=$(awk '/^full/ { for (i = 1; i <= NF; i++) if ($i ~ /^avg10=/) { split($i, a, "="); print a[2]; exit } }' "$PROC_ROOT/pressure/memory" 2>/dev/null)
+read_full_psi() {
+    awk '/^full/ { for (i = 1; i <= NF; i++) if ($i ~ /^avg10=/) { split($i, a, "="); print a[2]; exit } }' "$1" 2>/dev/null
+}
+
+DAEMON_CGROUP=$(systemctl show -p ControlGroup --value "$DAEMON_UNIT" 2>/dev/null || true)
+DAEMON_PSI=""
+DAEMON_OVER_HIGH=0
+if [[ "$DAEMON_CGROUP" == /* && "$DAEMON_CGROUP" != / ]]; then
+    DAEMON_MEMORY_DIR="${CGROUP_ROOT}${DAEMON_CGROUP}"
+    DAEMON_PSI=$(read_full_psi "$DAEMON_MEMORY_DIR/memory.pressure" || true)
+    DAEMON_HIGH=$(cat "$DAEMON_MEMORY_DIR/memory.high" 2>/dev/null || true)
+    DAEMON_CURRENT=$(cat "$DAEMON_MEMORY_DIR/memory.current" 2>/dev/null || true)
+    if [[ "$DAEMON_HIGH" =~ ^[0-9]+$ && "$DAEMON_CURRENT" =~ ^[0-9]+$ ]] &&
+       [ "$DAEMON_CURRENT" -ge "$DAEMON_HIGH" ]; then
+        DAEMON_OVER_HIGH=1
+    fi
+fi
+# Prefer pressure attributable to sync. Host PSI remains the fallback.
+PSI_FULL=${DAEMON_PSI:-$(read_full_psi "$PROC_ROOT/pressure/memory" || true)}
 [ -n "${PSI_FULL:-}" ] || PSI_FULL=0
 
 PSWPIN=$(awk '$1 == "pswpin" {print $2; exit}' "$PROC_ROOT/vmstat")
@@ -189,7 +207,9 @@ REASON=""
 if [ "$HEADROOM_PCT" -lt "$FREEZE_HEADROOM_PCT" ]; then
     REASON="headroom ${HEADROOM_PCT}% < ${FREEZE_HEADROOM_PCT}%"
 elif awk -v p="$PSI_FULL" -v t="$FREEZE_PSI" 'BEGIN {exit !(p+0 >= t+0)}'; then
-    if [ "$HEADROOM_PCT" -lt "$FREEZE_PSI_HEADROOM_PCT" ]; then
+    if [ -n "$DAEMON_PSI" ] && [ "$DAEMON_OVER_HIGH" -eq 1 ]; then
+        REASON="sync cgroup full stall avg10 ${DAEMON_PSI} at memory.high with host headroom ${HEADROOM_PCT}%"
+    elif [ "$HEADROOM_PCT" -lt "$FREEZE_PSI_HEADROOM_PCT" ]; then
         REASON="psi full avg10 ${PSI_FULL} >= ${FREEZE_PSI} with headroom ${HEADROOM_PCT}%"
     fi
 fi
