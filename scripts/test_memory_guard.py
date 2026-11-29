@@ -43,6 +43,9 @@ esac
 ''')
         self.command("recover", f"echo recover >> '{self.calls}'\n")
         self.metrics(900)
+        (self.cg / "memory.pressure").write_text("full avg10=25.00 avg60=0 avg300=0\n")
+        (self.cg / "memory.high").write_text("1024\n")
+        (self.cg / "memory.current").write_text("2048\n")
 
     def command(self, name, body):
         target = self.bin / name
@@ -119,6 +122,7 @@ esac
         self.assertEqual(self.actions(), ["pause", "resume", "resume"])
 
     def test_unattributed_host_pressure_does_not_pause_small_daemon(self):
+        (self.cg / "memory.pressure").unlink()
         self.metrics(100)
         for _ in range(3):
             self.tick()
