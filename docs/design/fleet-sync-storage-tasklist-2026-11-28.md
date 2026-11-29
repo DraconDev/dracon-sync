@@ -1,5 +1,11 @@
 # Fleet sync and storage tasklist
 
+## v0.114.0 release and post-release trim
+
+- [x] Publish v0.114.0 to crates.io and GitHub. The full workspace gates and packaged-install fixture passed. The downloaded crate matched the qualified archive, and the daemon loaded the verified release binary on 2026-11-29.
+- [x] Trim Writer and Platform after release. The publication proof removed 151 Writer spools and five Platform spools, totaling 5.18 GiB of measured source allocation. The measured fleet inventory fell from 21.90 GiB to 16.85 GiB of spool data during the trim window.
+- [ ] Recheck the remaining Writer spools. Writer still held 13.25 GiB, and the bounded cleanup pass deferred 134 spools. Tiles retained 0.61 GiB after its preview found no spools with publication proof.
+
 ## Publication
 
 - [x] Give short pushes a path past a long-running hook when host memory allows. Verified `.dracon` publishing while the browser hook was running.
