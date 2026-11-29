@@ -64,12 +64,17 @@ esac
         return self.calls.read_text().splitlines() if self.calls.exists() else []
 
     def test_retained_memory_recovers_once_then_low_footprint_resumes_despite_host_psi(self):
+        (self.cg / "memory.pressure").write_text("full avg10=25.00 avg60=0 avg300=0\n")
+        (self.cg / "memory.high").write_text("1024\n")
+        (self.cg / "memory.current").write_text("2048\n")
         self.tick()
         self.assertTrue(self.marker.exists())
         self.tick()
         self.tick()
         self.assertEqual(self.actions(), ["pause", "recover"])
         self.metrics(100)  # replacement is small, other tenants still stall
+        (self.cg / "memory.pressure").write_text("full avg10=0.00 avg60=0 avg300=0\n")
+        (self.cg / "memory.current").write_text("512\n")
         for _ in range(3):
             self.tick()
         self.assertFalse(self.marker.exists())
@@ -96,8 +101,13 @@ esac
         self.assertEqual(self.marker.read_text(), "manual replacement")
 
     def test_resume_failure_keeps_ownership_and_retries(self):
+        (self.cg / "memory.pressure").write_text("full avg10=25.00 avg60=0 avg300=0\n")
+        (self.cg / "memory.high").write_text("1024\n")
+        (self.cg / "memory.current").write_text("2048\n")
         self.tick()
         self.metrics(100)
+        (self.cg / "memory.pressure").write_text("full avg10=0.00 avg60=0 avg300=0\n")
+        (self.cg / "memory.current").write_text("512\n")
         failure = self.root / "resume-fails"
         failure.touch()
         for _ in range(3):

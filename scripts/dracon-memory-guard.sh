@@ -170,7 +170,7 @@ if [ "$HEADROOM_PCT" -lt "$FREEZE_HEADROOM_PCT" ]; then
 elif awk -v p="$PSI_FULL" -v t="$FREEZE_PSI" 'BEGIN {exit !(p+0 >= t+0)}'; then
     if [ -n "$DAEMON_PSI" ] && [ "$DAEMON_OVER_HIGH" -eq 1 ]; then
         REASON="sync cgroup full stall avg10 ${DAEMON_PSI} at memory.high with host headroom ${HEADROOM_PCT}%"
-    elif [ "$HEADROOM_PCT" -lt "$FREEZE_PSI_HEADROOM_PCT" ]; then
+    elif [ "$HEADROOM_PCT" -lt "$FREEZE_HEADROOM_PCT" ]; then
         REASON="psi full avg10 ${PSI_FULL} >= ${FREEZE_PSI} with headroom ${HEADROOM_PCT}%"
     fi
 fi
