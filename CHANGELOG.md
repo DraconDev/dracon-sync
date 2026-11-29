@@ -13,8 +13,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > is the canonical record.
 
 ## [Unreleased]
+## [0.114.0] - 2026-11-29
+
+### Added
+
+- Report publication admission waits, active pushes, and configured GitHub owners in the fleet dashboard.
+- Support configured automatic transfers of eligible private GitHub repositories when local Git storage exceeds 2 GiB. The 2 GiB GitHub limit on each push is measured separately.
+- Add a verification command that reconstructs a recovery record for an owned epoch spool and preserves the source.
 
 ### Fixed
+
+- Let short publications proceed alongside a long-running push hook when memory headroom permits. Distinguish admission waits from hook execution, guard refusals, and inspection failures.
+- Protect daemon-owned index locks with a kernel advisory lock. The stale-lock sweeper rechecks file identity after inspecting holders, so a live epoch or a replacement lock survives the sweep.
+- Keep redundant-spool cleanup off the commit path and require publication evidence from a configured remote. The legacy object-presence diagnostic is read-only. Live reclaim of spools that require recovery remains disabled.
+
 
 - **A deliberate asset retirement no longer wedges a watched repository.** The
   bucket forward-only guard is a hard stop on the daemon's commit path: one
