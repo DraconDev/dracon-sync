@@ -27,54 +27,9 @@
 #      sync on its own, and requires the footprint gate below so host pressure
 #      caused by OTHER tenants never brakes the fleet.
 #
-# FOOTPRINT GATE (2026-11-12, operator decision)
-#   The original rule froze on host headroom alone. Measured 2026-11-12: the
-#   daemon sat at 81 MiB RSS while tmux held 971 MiB and load was ~52; the
-#   guard still parked all 38 repos, which is host pressure that braking the
-#   sync cannot relieve. The 2026-11-11 incident it was written for looked
-#   different: the daemon itself was 1.4 GiB RSS + 1.2 GiB swap with a HUNG
-#   git push keeping repos in-flight.
-#
-#   So a freeze additionally requires the daemon to be holding at least
-#   FREEZE_RSS_FLOOR_MB (default 512) of NON-RECLAIMABLE memory — the
-#   cgroup's anon + unreclaimable slab + kernel_stack. That is the one
-#   quantity that both (a) explains swap thrash and (b) the daemon must
-#   actually be responsible for. Page cache and reclaimable slab are
-#   excluded: they free themselves under pressure. A push merely RUNNING is
-#   not a signal either — this fleet's healthy 4-gate runs take 12-26
-#   minutes, so "busy" would freeze the fleet most of the day.
-#   Neither condition present => the pressure is somebody else's and we do
-#   not brake. Set MEMORY_GUARD_FREEZE_RSS_FLOOR_MB to tune, or to 0 to
-#   restore the old host-only behaviour.
-#   3. RECOVER -- after a bounded pause, request a graceful daemon restart
-#      to release retained memory, at most once per cooldown.
-#   4. UNFREEZE -- only the marker THIS script created is ever removed, after
-#      recovery or when sync no longer materially contributes to pressure.
-#      A freeze the operator set by hand is never touched.
-#   5. UNSTICK THE COMPOSITOR -- if KWin logged new amdgpu pageflip timeouts
-#      since the last run, ask KWin to rebuild its scenegraph
-#      (org.kde.KWin /KWin reconfigure). This is the software equivalent of
-#      unplugging and replugging a monitor, done automatically.
-#
-# NOTE ON "AVAILABLE" MEMORY
-#   /proc/meminfo MemAvailable was observed reading exactly 0 on this host
-#   during the incident, so it is NOT used as the primary signal. Headroom is
-#   computed as MemFree + Buffers + Cached + SReclaimable, and PSI/swap-in
-#   velocity carry the rest of the signal.
-#
-# STATE
-#   ~/.dracon/memory/memory-guard.state
-set -u
+# The daemon cgroup's own memory.high and PSI provide attribution.
+# A fixed resident-memory threshold is not used.
 
-STATE_DIR="${MEMORY_GUARD_STATE_DIR:-$HOME/.dracon/memory}"
-STATE_FILE="$STATE_DIR/memory-guard.state"
-MARKER="${MEMORY_GUARD_MARKER:-$HOME/.dracon/dracon-sync.freeze}"
-ALTERNATE_MARKER="$HOME/.dracon/freeze/dracon-sync"
-SYNC_BIN="${MEMORY_GUARD_SYNC_BIN:-$HOME/.local/bin/dracon-sync}"
-KWIN_UNIT="${MEMORY_GUARD_KWIN_UNIT:-plasma-kwin_wayland.service}"
-# Explicit fixture roots also make the pressure decisions testable without
-# changing host memory, signalling the real daemon or touching manual markers.
-PROC_ROOT="${MEMORY_GUARD_PROC_ROOT:-/proc}"
 CGROUP_ROOT="${MEMORY_GUARD_CGROUP_ROOT:-/sys/fs/cgroup}"
 RECOVERY_HELPER="${MEMORY_GUARD_RECOVERY_HELPER:-$HOME/.dracon/scripts/recover-sync-memory.py}"
 RECOVER_AFTER_SECS="${MEMORY_GUARD_RECOVER_AFTER_SECS:-120}"
@@ -98,7 +53,6 @@ UNFREEZE_CALM_STREAK="${MEMORY_GUARD_UNFREEZE_CALM_STREAK:-10}"
 # Footprint gate: a freeze also needs the daemon (plus its git children) to
 # hold at least this much non-reclaimable memory. 0 disables the
 # gate entirely (pre-2026-11-12 host-only freezing).
-FREEZE_RSS_FLOOR_MB="${MEMORY_GUARD_FREEZE_RSS_FLOOR_MB:-512}"
 DAEMON_UNIT="${MEMORY_GUARD_DAEMON_UNIT:-dracon-sync-operator.service}"
 
 mkdir -p "$STATE_DIR" 2>/dev/null || true
@@ -217,81 +171,6 @@ if [ -z "$REASON" ] && [ "$SWAPIN_PAGES" -ge "$FREEZE_SWAPIN_PAGES" ]; then
     REASON="swap-in ${SWAPIN_PAGES} pages/s >= ${FREEZE_SWAPIN_PAGES}"
 fi
 
-# ── 2a. footprint gate ─────────────────────────────────────────────────────
-# See "FOOTPRINT GATE" in the header. Returns 0 when the sync daemon is a
-# material part of the pressure (freeze may proceed), 1 when it is not.
-#
-# Reads the real systemd unit and its non-reclaimable cgroup memory.
-# The descendant RSS walk is only a fallback when cgroup accounting is absent.
-daemon_footprint_kb() {
-    # What we want is the memory the daemon is actually CONSUMING pressure with
-    # — i.e. memory that cannot be reclaimed on demand. NOT MemoryCurrent,
-    # which counts page cache and reclaimable slab too.
-    #
-    # Measured 2026-11-12: MemoryCurrent 817 MiB decomposed into
-    #   anon 155 MiB | file 477 MiB | slab 181 MiB (unreclaimable only 0.2 MiB)
-    # so the unit's true non-reclaimable footprint was ~155 MiB while a naive
-    # MemoryCurrent read said 817 MiB — enough to pass a 512 MiB floor and
-    # re-introduce the exact false positive this gate exists to remove.
-    # (MemoryCurrent is bounded by MemoryHigh/Max, so with no cap set it also
-    # tracks the host-wide free-memory trend and drifts upward under pressure.)
-    #
-    # So: read the cgroup's own memory.stat and use
-    #     anon + slab_unreclaimable
-    # which is precisely "memory we cannot get back without swapping or
-    # killing". The 2026-11-11 incident (1.4 GiB anon + 1.2 GiB swap) still
-    # clears any sane floor; idle page cache never does.
-    local cg stat anon slab kern
-    cg=$(systemctl show -p ControlGroup --value "$DAEMON_UNIT" 2>/dev/null | sed -n '1p')
-    if [ -n "${cg:-}" ] && [ -r "${CGROUP_ROOT}${cg}/memory.stat" ]; then
-        stat="${CGROUP_ROOT}${cg}/memory.stat"
-    elif [ -n "${cg:-}" ] && [ -r "${CGROUP_ROOT}/system.slice/${cg##*/}/memory.stat" ]; then
-        stat="${CGROUP_ROOT}/system.slice/${cg##*/}/memory.stat"
-    fi
-    if [ -n "${stat:-}" ] && [ -r "$stat" ]; then
-        anon=$(memstat_kb "$stat" anon)
-        slab=$(memstat_kb "$stat" slab_unreclaimable)
-        kern=$(memstat_kb "$stat" kernel_stack)
-        echo $(( ${anon:-0} + ${slab:-0} + ${kern:-0} ))
-        return
-    fi
-    # Fallback: RSS of the daemon plus every descendant (a gate runner spawns
-    # a tree, and the hung push of the 11-11 incident lived in a child).
-    local pid rss=0 child queue cur kids
-    pid=$(systemctl show -p MainPID --value "$DAEMON_UNIT" 2>/dev/null || echo 0)
-    [ -n "${pid:-}" ] && [ "$pid" -gt 0 ] 2>/dev/null || { echo 0; return; }
-    rss=$(ps -o rss= -p "$pid" 2>/dev/null | tr -d ' ')
-    [ -n "${rss:-}" ] || rss=0
-    queue="$pid"
-    while [ -n "$queue" ]; do
-        cur=${queue%% *}
-        case "$queue" in *" "*) queue=${queue#* } ;; *) queue="" ;; esac
-        kids=$(pgrep -P "$cur" 2>/dev/null | tr '\n' ' ')
-        for child in $kids; do
-            local crss
-            crss=$(ps -o rss= -p "$child" 2>/dev/null | tr -d ' ')
-            [ -n "${crss:-}" ] || crss=0
-            rss=$((rss + crss))
-            queue="$queue $child"
-        done
-    done
-    echo "${rss:-0}"
-}
-
-footprint_gate_ok() {
-    # 0 disables the gate: behave exactly as before 2026-11-12.
-    if [ "${FREEZE_RSS_FLOOR_MB:-512}" -le 0 ]; then
-        return 0
-    fi
-    local floor_kb rss
-    floor_kb=$((FREEZE_RSS_FLOOR_MB * 1024))
-    rss=$DAEMON_FOOTPRINT_KB
-    # The whole decision: is the daemon holding enough NON-RECLAIMABLE memory
-    # to be part of the pressure at all? A hung push shows up here as growing
-    # anon; a failing pre-push hook does not, and must not brake the fleet.
-    [ "${rss:-0}" -ge "$floor_kb" ]
-}
-
 # A marker deleted by the watchdog or replaced by an operator is no longer
 # ours, even while pressure persists. Never resume somebody else's pause.
 if [ "$FROZEN_BY_US" -eq 1 ]; then
@@ -312,15 +191,6 @@ if [ -e "$ALTERNATE_MARKER" ]; then
     MANUAL_HOLD=1
 fi
 
-DAEMON_FOOTPRINT_KB=$(daemon_footprint_kb)
-ATTRIBUTED=1
-if ! footprint_gate_ok; then
-    ATTRIBUTED=0
-    if [ -n "$REASON" ]; then
-        echo "guard: host pressure not caused by sync -- ${REASON} (daemon holds ${DAEMON_FOOTPRINT_KB} kB of non-reclaimable memory < ${FREEZE_RSS_FLOOR_MB} MB); not freezing"
-        REASON=""
-    fi
-fi
 
 if [ -n "$REASON" ]; then
     BAD_STREAK=$((BAD_STREAK + 1))
@@ -360,11 +230,7 @@ else
     BAD_STREAK=0
     if [ "$FROZEN_BY_US" -eq 1 ] && [ "$MANUAL_HOLD" -eq 0 ]; then
         HEALTHY_STREAK=$((HEALTHY_STREAK + 1))
-        if [ "$ATTRIBUTED" -eq 0 ]; then
-            UNATTRIBUTED_STREAK=$((UNATTRIBUTED_STREAK + 1))
-        else
-            UNATTRIBUTED_STREAK=0
-        fi
+        UNATTRIBUTED_STREAK=0
         # Other tenants' PSI cannot hold a freshly restarted, small daemon
         # frozen. The same footprint floor that controls entry controls exit.
         if [ "$UNATTRIBUTED_STREAK" -ge "$UNFREEZE_STREAK" ] ||
@@ -374,7 +240,7 @@ else
                { [ "$HEALTHY_STREAK" -ge "$UNFREEZE_CALM_STREAK" ] &&
                  [ "$HEADROOM_PCT" -ge "$FREEZE_HEADROOM_PCT" ]; }; }; }; then
             if "$SYNC_BIN" resume >/dev/null 2>&1; then
-                echo "guard: released sync freeze -- headroom ${HEADROOM_PCT}%, psi ${PSI_FULL}, sync footprint ${DAEMON_FOOTPRINT_KB} kB"
+                echo "guard: released sync freeze -- headroom ${HEADROOM_PCT}%, psi ${PSI_FULL}"
                 FROZEN_BY_US=0
                 HEALTHY_STREAK=0
                 UNATTRIBUTED_STREAK=0
