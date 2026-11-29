@@ -240,12 +240,10 @@ else
         UNATTRIBUTED_STREAK=0
         # Other tenants' PSI cannot hold a freshly restarted, small daemon
         # frozen. The same footprint floor that controls entry controls exit.
-        if [ "$UNATTRIBUTED_STREAK" -ge "$UNFREEZE_STREAK" ] ||
-           { awk -v p="$PSI_FULL" -v t="$UNFREEZE_PSI" 'BEGIN {exit !(p+0 < t+0)}' &&
-             { { [ "$HEALTHY_STREAK" -ge "$UNFREEZE_STREAK" ] &&
-                 [ "$HEADROOM_PCT" -gt "$UNFREEZE_HEADROOM_PCT" ]; } ||
-               { [ "$HEALTHY_STREAK" -ge "$UNFREEZE_CALM_STREAK" ] &&
-                 [ "$HEADROOM_PCT" -ge "$FREEZE_HEADROOM_PCT" ]; }; }; }; then
+        if awk -v p="$PSI_FULL" -v t="$UNFREEZE_PSI" 'BEGIN {exit !(p+0 < t+0)}' &&
+           [ "$HEADROOM_PCT" -ge "$FREEZE_HEADROOM_PCT" ] &&
+           { [ "$HEALTHY_STREAK" -ge "$UNFREEZE_STREAK" ] ||
+             [ "$HEALTHY_STREAK" -ge "$UNFREEZE_CALM_STREAK" ]; }; then
             if "$SYNC_BIN" resume >/dev/null 2>&1; then
                 echo "guard: released sync freeze -- headroom ${HEADROOM_PCT}%, psi ${PSI_FULL}"
                 FROZEN_BY_US=0
