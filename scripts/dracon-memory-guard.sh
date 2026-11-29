@@ -17,49 +17,33 @@
 #   daemon via the daemon's own supported freeze marker, before the host
 #   reaches the cliff.
 #
-# WHAT IT DOES
-#   1. Every 30s: sample reclaimable headroom, PSI memory (full avg10) and
-#      swap-in velocity from /proc.
-#   2. FREEZE  -- when sync materially contributes to host pressure or
-#      sustained stalls at its own memory.high limit, pause the sync daemon
-#      (dracon-sync pause -> ~/.dracon/dracon-sync.freeze). Requires the
-#      condition on two consecutive checks so a transient spike cannot freeze
-#      sync on its own, and requires the footprint gate below so host pressure
-#      caused by OTHER tenants never brakes the fleet.
-#
-# The daemon cgroup's own memory.high and PSI provide attribution.
-# A fixed resident-memory threshold is not used.
+# The guard samples memory every 30 seconds. Sustained stalls in the sync
+# cgroup can pause sync and request a graceful restart. Manual pauses are
+# protected. The guard also requests KWin recovery after new pageflip timeouts.
 
-CGROUP_ROOT="${MEMORY_GUARD_CGROUP_ROOT:-/sys/fs/cgroup}"
-PROC_ROOT="${MEMORY_GUARD_PROC_ROOT:-/proc}"
-STATE_DIR="${MEMORY_GUARD_STATE_DIR:-$HOME/.local/state/dracon-memory-guard}"
-STATE_FILE="${MEMORY_GUARD_STATE_FILE:-$STATE_DIR/state}"
+set -u
+
+STATE_DIR="${MEMORY_GUARD_STATE_DIR:-$HOME/.dracon/memory}"
+STATE_FILE="$STATE_DIR/memory-guard.state"
 MARKER="${MEMORY_GUARD_MARKER:-$HOME/.dracon/dracon-sync.freeze}"
-ALTERNATE_MARKER="${MEMORY_GUARD_ALTERNATE_MARKER:-$HOME/.dracon/freeze/dracon-sync}"
+ALTERNATE_MARKER="$HOME/.dracon/freeze/dracon-sync"
 SYNC_BIN="${MEMORY_GUARD_SYNC_BIN:-$HOME/.local/bin/dracon-sync}"
-KWIN_UNIT="${MEMORY_GUARD_KWIN_UNIT:-plasma-kwin_x11.service}"
+KWIN_UNIT="${MEMORY_GUARD_KWIN_UNIT:-plasma-kwin_wayland.service}"
+# Explicit fixture roots also make the pressure decisions testable without
+# changing host memory, signalling the real daemon or touching manual markers.
+PROC_ROOT="${MEMORY_GUARD_PROC_ROOT:-/proc}"
+CGROUP_ROOT="${MEMORY_GUARD_CGROUP_ROOT:-/sys/fs/cgroup}"
 RECOVERY_HELPER="${MEMORY_GUARD_RECOVERY_HELPER:-$HOME/.dracon/scripts/recover-sync-memory.py}"
 RECOVER_AFTER_SECS="${MEMORY_GUARD_RECOVER_AFTER_SECS:-120}"
 RECOVERY_COOLDOWN_SECS="${MEMORY_GUARD_RECOVERY_COOLDOWN_SECS:-1800}"
 
-# Thresholds (see rationale above). Overridable for tuning and for tests.
-FREEZE_HEADROOM_PCT="${MEMORY_GUARD_FREEZE_HEADROOM_PCT:-8}"        # freeze below this much reclaimable headroom
-FREEZE_PSI="${MEMORY_GUARD_FREEZE_PSI:-15.0}"                        # ... or this much full-stall pressure ...
-FREEZE_PSI_HEADROOM_PCT="${MEMORY_GUARD_FREEZE_PSI_HEADROOM_PCT:-25}"  # ... combined with headroom this low
-FREEZE_SWAPIN_PAGES="${MEMORY_GUARD_FREEZE_SWAPIN_PAGES:-150000}"    # ... or this swap-in velocity (pages/s)
-FREEZE_STREAK="${MEMORY_GUARD_FREEZE_STREAK:-2}"                     # consecutive bad checks before freezing
-UNFREEZE_HEADROOM_PCT="${MEMORY_GUARD_UNFREEZE_HEADROOM_PCT:-25}"    # release only above this
-UNFREEZE_PSI="${MEMORY_GUARD_UNFREEZE_PSI:-5.0}"                      # ... and below this
-UNFREEZE_STREAK="${MEMORY_GUARD_UNFREEZE_STREAK:-3}"                  # ... for this many consecutive checks
-# CHANGED 2026-11-13: a second release path. This host's baseline headroom
-# under a full agent fleet sits around 10-20%, so the >25% rule alone can keep
-# sync frozen until the 30m watchdog even after the stall is long over. If PSI
-# has stayed calm for this many consecutive checks (default 10 x 30s = 5 min)
-# and headroom is above the freeze floor, release anyway.
-UNFREEZE_CALM_STREAK="${MEMORY_GUARD_UNFREEZE_CALM_STREAK:-10}"
-# Footprint gate: a freeze also needs the daemon (plus its git children) to
-# hold at least this much non-reclaimable memory. 0 disables the
-# gate entirely (pre-2026-11-12 host-only freezing).
+# Host headroom and swap activity can corroborate stalls below memory.high.
+FREEZE_HEADROOM_PCT="${MEMORY_GUARD_FREEZE_HEADROOM_PCT:-8}"
+FREEZE_PSI="${MEMORY_GUARD_FREEZE_PSI:-15.0}"
+FREEZE_SWAPIN_PAGES="${MEMORY_GUARD_FREEZE_SWAPIN_PAGES:-150000}"
+FREEZE_STREAK="${MEMORY_GUARD_FREEZE_STREAK:-2}"
+UNFREEZE_PSI="${MEMORY_GUARD_UNFREEZE_PSI:-5.0}"
+UNFREEZE_STREAK="${MEMORY_GUARD_UNFREEZE_STREAK:-3}"
 DAEMON_UNIT="${MEMORY_GUARD_DAEMON_UNIT:-dracon-sync-operator.service}"
 
 mkdir -p "$STATE_DIR" 2>/dev/null || true
@@ -76,7 +60,6 @@ read_state() {
     MARKER_MTIME="${MARKER_MTIME:-0}"
     FROZEN_BY_US="${FROZEN_BY_US:-0}"
     LAST_RECOVERY_EPOCH="${LAST_RECOVERY_EPOCH:-0}"
-    UNATTRIBUTED_STREAK="${UNATTRIBUTED_STREAK:-0}"
 }
 
 write_state() {
@@ -89,24 +72,10 @@ MARKER_INODE=$MARKER_INODE
 MARKER_MTIME=$MARKER_MTIME
 FROZEN_BY_US=$FROZEN_BY_US
 LAST_RECOVERY_EPOCH=$LAST_RECOVERY_EPOCH
-UNATTRIBUTED_STREAK=$UNATTRIBUTED_STREAK
 EOF
 }
 
 meminfo_kb() { awk -v k="$1:" '$1 == k {print $2; exit}' "$PROC_ROOT/meminfo"; }
-
-# Read one field out of a cgroup v2 memory.stat file and return it in kB.
-# cgroup v2 memory.stat values are BYTES (cgroup v1 memory.usage_in_bytes too);
-# treating them as kB inflates the reading 1024x, which would make the freeze
-# gate always pass. Caught 2026-11-12 by cross-checking against MemoryCurrent.
-memstat_kb() {
-    local bytes
-    bytes=$(awk -v k="$2" '$1 == k {print $2; exit}' "$1" 2>/dev/null)
-    case "${bytes:-}" in
-        ""|*[!0-9]*) echo 0 ;;
-        *) echo $((bytes / 1024)) ;;
-    esac
-}
 
 read_state
 
@@ -118,7 +87,7 @@ HEADROOM_KB=$(awk '
 HEADROOM_PCT=$((HEADROOM_KB * 100 / TOTAL_KB))
 
 read_full_psi() {
-    awk '/^full/ { for (i = 1; i <= NF; i++) if ($i ~ /^avg10=/) { split($i, a, "="); print a[2]; exit } }' "$1" 2>/dev/null
+    awk '$1 == "full" { for (i = 2; i <= NF; i++) if ($i ~ /^avg10=[0-9]+(\.[0-9]+)?$/) { sub(/^avg10=/, "", $i); print $i; exit } }' "$1" 2>/dev/null
 }
 
 DAEMON_CGROUP=$(systemctl show -p ControlGroup --value "$DAEMON_UNIT" 2>/dev/null || true)
@@ -134,9 +103,6 @@ if [[ "$DAEMON_CGROUP" == /* && "$DAEMON_CGROUP" != / ]]; then
         DAEMON_OVER_HIGH=1
     fi
 fi
-# Prefer pressure attributable to sync. Host PSI remains the fallback.
-PSI_FULL=${DAEMON_PSI:-$(read_full_psi "$PROC_ROOT/pressure/memory" || true)}
-[ -n "${PSI_FULL:-}" ] || PSI_FULL=0
 
 PSWPIN=$(awk '$1 == "pswpin" {print $2; exit}' "$PROC_ROOT/vmstat")
 [ -n "${PSWPIN:-}" ] || PSWPIN=0
@@ -165,17 +131,14 @@ fi
 
 # ── 2. freeze / unfreeze the sync daemon ────────────────────────────────────
 REASON=""
-if [ "$HEADROOM_PCT" -lt "$FREEZE_HEADROOM_PCT" ]; then
-    REASON="headroom ${HEADROOM_PCT}% < ${FREEZE_HEADROOM_PCT}%"
-elif awk -v p="$PSI_FULL" -v t="$FREEZE_PSI" 'BEGIN {exit !(p+0 >= t+0)}'; then
-    if [ -n "$DAEMON_PSI" ] && [ "$DAEMON_OVER_HIGH" -eq 1 ]; then
+if [ -n "$DAEMON_PSI" ] &&
+   awk -v p="$DAEMON_PSI" -v t="$FREEZE_PSI" 'BEGIN {exit !(p+0 >= t+0)}'; then
+    if [ "$DAEMON_OVER_HIGH" -eq 1 ]; then
         REASON="sync cgroup full stall avg10 ${DAEMON_PSI} at memory.high with host headroom ${HEADROOM_PCT}%"
-    elif [ "$HEADROOM_PCT" -lt "$FREEZE_HEADROOM_PCT" ]; then
-        REASON="psi full avg10 ${PSI_FULL} >= ${FREEZE_PSI} with headroom ${HEADROOM_PCT}%"
+    elif [ "$HEADROOM_PCT" -lt "$FREEZE_HEADROOM_PCT" ] ||
+         [ "$SWAPIN_PAGES" -ge "$FREEZE_SWAPIN_PAGES" ]; then
+        REASON="sync cgroup full stall avg10 ${DAEMON_PSI} with host headroom ${HEADROOM_PCT}% and swap-in ${SWAPIN_PAGES} pages/s"
     fi
-fi
-if [ -z "$REASON" ] && [ "$SWAPIN_PAGES" -ge "$FREEZE_SWAPIN_PAGES" ]; then
-    REASON="swap-in ${SWAPIN_PAGES} pages/s >= ${FREEZE_SWAPIN_PAGES}"
 fi
 
 # A marker deleted by the watchdog or replaced by an operator is no longer
@@ -186,7 +149,6 @@ if [ "$FROZEN_BY_US" -eq 1 ]; then
     if [ "$CUR_INODE" != "$MARKER_INODE" ] || [ "$CUR_MTIME" != "$MARKER_MTIME" ]; then
         FROZEN_BY_US=0
         HEALTHY_STREAK=0
-        UNATTRIBUTED_STREAK=0
         echo "guard: owned freeze marker was removed or replaced; relinquishing ownership"
     fi
 fi
@@ -198,11 +160,9 @@ if [ -e "$ALTERNATE_MARKER" ]; then
     MANUAL_HOLD=1
 fi
 
-
 if [ -n "$REASON" ]; then
     BAD_STREAK=$((BAD_STREAK + 1))
     HEALTHY_STREAK=0
-    UNATTRIBUTED_STREAK=0
     if [ "$BAD_STREAK" -ge "$FREEZE_STREAK" ]; then
         if [ "$FROZEN_BY_US" -eq 0 ]; then
             if [ ! -e "$MARKER" ] && [ "$MANUAL_HOLD" -eq 0 ]; then
@@ -224,7 +184,7 @@ if [ -n "$REASON" ]; then
                [ $((now - LAST_RECOVERY_EPOCH)) -ge "$RECOVERY_COOLDOWN_SECS" ]; then
                 if "$RECOVERY_HELPER" --unit "$DAEMON_UNIT" --executable "$SYNC_BIN"; then
                     LAST_RECOVERY_EPOCH=$now
-                    echo "guard: requested graceful memory recovery; owned freeze retained until footprint falls"
+                    echo "guard: requested graceful memory recovery; owned freeze retained until pressure clears"
                 else
                     echo "guard: graceful recovery unavailable; owned freeze remains protected by the watchdog"
                 fi
@@ -236,19 +196,17 @@ if [ -n "$REASON" ]; then
 else
     BAD_STREAK=0
     if [ "$FROZEN_BY_US" -eq 1 ] && [ "$MANUAL_HOLD" -eq 0 ]; then
-        HEALTHY_STREAK=$((HEALTHY_STREAK + 1))
-        UNATTRIBUTED_STREAK=0
-        # Other tenants' PSI cannot hold a freshly restarted, small daemon
-        # frozen. The same footprint floor that controls entry controls exit.
-        if awk -v p="$PSI_FULL" -v t="$UNFREEZE_PSI" 'BEGIN {exit !(p+0 < t+0)}' &&
-           [ "$HEADROOM_PCT" -ge "$FREEZE_HEADROOM_PCT" ] &&
-           { [ "$HEALTHY_STREAK" -ge "$UNFREEZE_STREAK" ] ||
-             [ "$HEALTHY_STREAK" -ge "$UNFREEZE_CALM_STREAK" ]; }; then
+        if [ -n "$DAEMON_PSI" ] && [ "$HEADROOM_PCT" -ge "$FREEZE_HEADROOM_PCT" ] &&
+           awk -v p="$DAEMON_PSI" -v t="$UNFREEZE_PSI" 'BEGIN {exit !(p+0 < t+0)}'; then
+            HEALTHY_STREAK=$((HEALTHY_STREAK + 1))
+        else
+            HEALTHY_STREAK=0
+        fi
+        if [ "$HEALTHY_STREAK" -ge "$UNFREEZE_STREAK" ]; then
             if "$SYNC_BIN" resume >/dev/null 2>&1; then
-                echo "guard: released sync freeze -- headroom ${HEADROOM_PCT}%, psi ${PSI_FULL}"
+                echo "guard: released sync freeze -- headroom ${HEADROOM_PCT}%, sync cgroup full stall avg10 ${DAEMON_PSI}"
                 FROZEN_BY_US=0
                 HEALTHY_STREAK=0
-                UNATTRIBUTED_STREAK=0
             else
                 echo "guard: resume failed; retaining ownership for retry"
             fi
