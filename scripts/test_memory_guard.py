@@ -75,7 +75,7 @@ esac
         self.tick()
         self.tick()
         self.assertEqual(self.actions(), ["pause", "recover"])
-        self.metrics(100)  # replacement is small, other tenants still stall
+        self.metrics(100, psi=0)  # replacement is small, other tenants still stall
         (self.cg / "memory.pressure").write_text("full avg10=0.00 avg60=0 avg300=0\n")
         (self.cg / "memory.current").write_text("512\n")
         for _ in range(3):
@@ -108,7 +108,7 @@ esac
         (self.cg / "memory.high").write_text("1024\n")
         (self.cg / "memory.current").write_text("2048\n")
         self.tick()
-        self.metrics(100)
+        self.metrics(100, psi=0)
         (self.cg / "memory.pressure").write_text("full avg10=0.00 avg60=0 avg300=0\n")
         (self.cg / "memory.current").write_text("512\n")
         failure = self.root / "resume-fails"
