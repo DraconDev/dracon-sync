@@ -3533,13 +3533,7 @@ fn emit_repo_failure(json: bool, prefix: &str, repo: &Path, error: impl std::fmt
     }
 }
 
-/// Print the `repos` column legend. Invoked by `dracon-sync repos --legend`
-/// (2026-07-08) AND by the default report footer (v0.113.12, goal-list
-/// 2026-07-29: the operator was confused by the v0.113.8 columns even WITH
-/// the `--legend` pointer line — an explanation you have to remember to ask
-/// for doesn't explain). Rewritten in v0.113.12 to match the columns that
-/// actually ship in the rich table (the old text referenced removed columns:
-/// MOD, PUSH-TO, "Daemon =").
+/// Print the full column key on demand.
 fn print_repos_legend() {
     let width = usize::from(terminal_width().unwrap_or(LEGEND_MIN_WIDTH as u16)).clamp(60, 160);
     print_legend_panel(&legend_display_lines(width));
@@ -3603,28 +3597,6 @@ fn legend_display_lines(width: usize) -> Vec<String> {
     legend_panel_lines("REPOSITORY LEGEND", repos_legend_rows(), width)
 }
 
-/// CHANGED 2026-11-20 (operator: "the legend is short"): the inline box
-/// explained only 3 of the table's columns, leaving STATUS, the change
-/// icons, REM, the commit pulse, GIT SIZE and TOUCHED undecoded unless the
-/// operator knew to ask for `--legend`. One line per column now; the full
-/// key keeps the long-form evidence rules.
-fn repos_inline_legend_rows() -> &'static [(&'static str, &'static str)] {
-    &[
-        ("STATUS", "✅ clean · 🟡 queued · 🔄 working · 📤 publishing (tip not on remotes yet) · ⏳ retrying · ⏸️ paused · 🔴 stalled · 🚫 blocked/excluded · ❔ unknown (no fresh daemon verdict)"),
-        ("SUMMARY", "Active includes queued, working, publishing and retrying. Warnings include stalled, blocked and unknown. Inspection failures are listed above the table."),
-        ("REPO", "🔒 private · > nested repo/submodule"),
-        ("MIRROR LAG", "Most commits missing from any configured mirror, based on local tracking refs."),
-        ("CHANGES", "📝 modified · 📦 staged · 🆕 untracked · 🚫 excluded files"),
-        ("A/B", "Commits ahead of or behind the configured upstream."),
-        ("PUSH", "✅ OK / ❌ FAIL and age show the last recorded push attempt or newer confirmed origin push."),
-        ("OWNER", "Configured GitHub repository owner beside 🐙 · 🦊 GitLab and 🗻 Codeberg show destinations"),
-        ("1H 6H 24H", "commits in the last hour / 6 hours / 24 hours"),
-        ("GIT SIZE", "local Git storage (own+nested) · 🟡 own ≥2 GiB, review assets · 🔴 pending push flagged over GitHub’s 2 GiB limit"),
-        ("TOUCHED", "author of the latest commit"),
-        ("DETAILS", "dracon-sync repos <name> · --legend for the full key · --deep to refresh pack/history checks"),
-    ]
-}
-
 /// Wrap legend prose at word boundaries using terminal display width.
 /// Legend entries contain emoji, so byte/character counts are not enough.
 fn wrap_legend_text(value: &str, max_width: usize) -> String {
@@ -3683,7 +3655,8 @@ fn pack_evidence_hint(
 
 fn repos_legend_rows() -> &'static [(&'static str, &'static str)] {
     &[
-        ("STATUS", "Current convergence: ✅ clean/idle · ⚠️ synced with guard notice · 🟡 queued · 🔄 working · ⏳ retrying · 🚫 excluded/blocked · 🔴 stalled · ❔ unknown"),
+        ("STATUS", "Current convergence: ✅ clean/idle · ⚠️ synced with guard notice · 🟡 queued · 🔄 working · 📤 publishing · ⏳ retrying · 🚫 excluded/blocked · 🔴 stalled · ❔ unknown"),
+        ("SUMMARY", "Active includes queued, working, publishing and retrying. Warnings include stalled, blocked and unknown. Inspection failures are listed above the table."),
         (
             "MIRROR LAG",
             "Most commits missing from any configured mirror, using local tracking refs.",
@@ -3733,7 +3706,7 @@ fn repos_legend_rows() -> &'static [(&'static str, &'static str)] {
         ("", ""),
         (
             "hint",
-            "`dracon-sync repos <name>` = detail · `repos --legend` = this key",
+            "`dracon-sync repos <name>` = detail · `repos --deep` refreshes pack and history checks",
         ),
     ]
 }
@@ -3741,22 +3714,6 @@ fn repos_legend_rows() -> &'static [(&'static str, &'static str)] {
 #[cfg(test)]
 fn repos_legend_lines() -> Vec<String> {
     legend_display_lines(LEGEND_MIN_WIDTH)
-}
-
-/// Print a compact, styled key above the rich repositories table.
-fn print_repos_legend_footer(rows: &[RepoReportRow]) {
-    let width = usize::from(terminal_width().unwrap_or(LEGEND_MIN_WIDTH as u16)).clamp(60, 160);
-    let show_mirror_lag = show_mirror_lag(rows);
-    let legend = repos_inline_legend_rows()
-        .iter()
-        .copied()
-        .filter(|(label, _)| *label != RICH_COLUMN_NAMES[MIRROR_LAG_COLUMN] || show_mirror_lag)
-        .collect::<Vec<_>>();
-    print_legend_panel(&legend_panel_lines(
-        "READING THIS TABLE",
-        &legend,
-        width,
-    ));
 }
 
 /// ADDED 2026-07-24 (v0.112.40): short-lived TTL on the mtime-keyed
@@ -5524,50 +5481,21 @@ pub(crate) async fn run_repos_report(
             );
         }
     }
-    // ---- Summary banner (color-aware, no raw ANSI when piped) ----
-    // NOTE (v0.112.36): WARN uses 🟡 (yellow circle, unicode-width = 2)
-    // instead of ⚠️ (width-1 glyph rendered 2 cells wide) — the width
-    // mismatch used to drift table separators one column right.
-    let filter_note = match filter {
-        RepoFilter::All => String::new(),
-        RepoFilter::Concern | RepoFilter::Warn => format!(
-            "  (all: OK {} ACTIVE {} WARN {} CONCERN {})",
-            ok_count_all, active_count_all, warn_count_all, concern_count_all
-        ),
-    };
-    // v0.113.27 (operator: "make the top better looking too", picked
-    // the single banner line): one styled rule in the legend-rule
-    // language, counts inline, padded with ─ to the table width.
-    let banner_plain = format!(
-        "── dracon-sync repos ── 📦 {total} inspected · ✅ {ok_count} clean · 🟣 {pending_count} pending · 🔄 {active_count} active · 🟡 {warn_count} warnings · ❌ {concern_count} concerns · ⛔ {init_or_status_failures} inspection failures{filter_note_plain}",
-        total = rows.len(),
-        filter_note_plain = match filter {
-            RepoFilter::All => String::new(),
-            RepoFilter::Concern | RepoFilter::Warn => format!(
-                " · (all: {} ok {} pending {} active {} warn {} concern)",
-                ok_count_all,
-                pending_count_all,
-                active_count_all,
-                warn_count_all,
-                concern_count_all
-            ),
-        },
-    );
-    let banner_colored = format!(
-        "── dracon-sync repos ── 📦 {} inspected · {} clean · {} pending · {} active · {} warnings · {} concerns · ⛔ {} inspection failures{}",
-        rows.len(),
-        ansi("32", &format!("✅ {ok_count}")),
-        ansi("35", &format!("🟣 {pending_count}")),
-        ansi("36", &format!("🔄 {active_count}")),
-        ansi("33", &format!("🟡 {warn_count}")),
-        ansi("31", &format!("❌ {concern_count}")),
+    println!("dracon-sync repos · {} inspected", rows.len(),);
+    println!(
+        "{} clean · {} pending · {} active · {} warnings · {} concerns · {} inspection failures",
+        ansi("32", &ok_count.to_string()),
+        ansi("35", &pending_count.to_string()),
+        ansi("36", &active_count.to_string()),
+        ansi("33", &warn_count.to_string()),
+        ansi("31", &concern_count.to_string()),
         init_or_status_failures,
-        filter_note,
     );
-    let pad_target = (terminal_width().unwrap_or(LEGEND_MIN_WIDTH as u16) as usize).min(190);
-    let pad =
-        pad_target.saturating_sub(unicode_width::UnicodeWidthStr::width(banner_plain.as_str()) + 1);
-    println!("{banner_colored} {}", "─".repeat(pad));
+    if !matches!(filter, RepoFilter::All) {
+        println!(
+            "Fleet totals · {ok_count_all} clean · {pending_count_all} pending · {active_count_all} active · {warn_count_all} warnings · {concern_count_all} concerns"
+        );
+    }
     println!();
 
     // v0.113.32 (operator: "a paused daemon is a good thing to check
@@ -5579,10 +5507,7 @@ pub(crate) async fn run_repos_report(
         // v0.113.87: same text as the footer under the table (one
         // source of truth), so the top and the bottom never disagree
         // about how long the fleet has been down.
-        let pause_plain = freeze_notice_text(state);
-        let pause_pad = pad_target
-            .saturating_sub(unicode_width::UnicodeWidthStr::width(pause_plain.as_str()) + 1);
-        println!("{} {}", ansi("1;33", &pause_plain), "─".repeat(pause_pad));
+        println!("{}", ansi("1;33", &freeze_notice_text(state)));
         println!();
     }
     // ---- Layout tier dispatch (operator's preference: tiered output, not single fixed) ----
@@ -5625,16 +5550,13 @@ pub(crate) async fn run_repos_report(
     }
     match tier {
         LayoutTier::Rich => {
-            // v0.113.31 (operator): legend moved ABOVE the table —
-            // terminals auto-scroll to the bottom when the command
-            // finishes, so the table (the thing you actually look
-            // at) must be the LAST thing printed; a bottom legend
-            // forced a scroll-up every run.
-            // v0.113.18 (audit M3): the legend documents the RICH
-            // columns — printing it with the compact/full tiers
-            // described columns those tiers don't have. `--legend`
-            // remains the on-demand form for every tier.
-            print_repos_legend_footer(&rows);
+            println!(
+                "{}",
+                colorize(
+                    "📝 modified · 📦 staged · 🆕 untracked · 🚫 excluded  |  dracon-sync repos --legend",
+                    Color::DarkGrey,
+                )
+            );
             print_repos_rich_table(
                 &rows,
                 &filter,
@@ -5673,11 +5595,6 @@ pub(crate) async fn run_repos_report(
             );
         }
     }
-    // v0.113.12 (goal-list 2026-07-29): the legend prints UNDER the
-    // table by default (width-gated; --legend remains the on-demand
-    // form). v0.113.18: rich tier only (moved into the match arm
-    // above — audit M3).
-
     // v0.113.87: freeze notice AFTER the table. The top banner
     // (v0.113.32) already carries this, but it prints on line 2 of a
     // 59-line report, so an operator reading the PENDING column at the
@@ -7425,7 +7342,7 @@ fn print_repos_attention(rows: &[RepoReportRow], width: u16) {
 /// ADDED 2026-07-22 (v0.112.38): the default table view — a rich
 /// 16-column table (`#` · STATUS · REPO · MIRROR LAG · 📝📦🆕🚫 · A/B ·
 /// PUSH · REM · 1H/6H/24H · SIZE · TOUCHED), auto-picked for terminals
-/// at 125 columns and up (REPO grows to fill the available width). The operator
+/// at 125 columns and up. The operator
 /// wanted "a very rich table" as the default, with detail available on
 /// demand (`repos <name>` or `--layout vertical`).
 ///
@@ -7612,7 +7529,7 @@ fn build_repos_rich_table_with_hidden(
     const MIN_REPO_COL: usize = 19;
     const MAX_REPO_LABEL: usize = 40;
     // Reserve room for the longest label up to the cap, plus the lock,
-    // nested-repo badge, and cell padding. Any spare width goes to REPO.
+    // nested-repo badge, and cell padding.
     let label_width = labels
         .iter()
         .map(|label| unicode_width::UnicodeWidthStr::width(label.as_str()))
@@ -7642,9 +7559,14 @@ fn build_repos_rich_table_with_hidden(
         .filter(|column| *column != MIRROR_LAG_COLUMN || show_mirror_lag)
         .collect();
     let kept = rich_kept_columns(&all_widths, width, &columns);
-    let repo_col = width
+    let available_repo_col = width
         .saturating_sub(rich_columns_total(&all_widths, &kept) - all_widths[2])
         .max(MIN_REPO_COL.saturating_sub(push_col - PUSH_COL));
+    let repo_col = if full_path {
+        available_repo_col
+    } else {
+        available_repo_col.min(preferred_repo_col)
+    };
     // CHANGED 2026-11-20: 16 -> 12. The header is 10 cells and the value a
     // short count, so 4 of the 16 were dead space while repository names
     // truncated; the freed columns go to the REPO flex column.
@@ -7718,9 +7640,8 @@ fn build_repos_rich_table_with_hidden(
     table.set_style(TableComponent::MiddleHeaderIntersections, '─');
     table.set_style(TableComponent::RightHeaderIntersection, '┤');
     table.set_content_arrangement(ContentArrangement::Dynamic);
-    if (40..=2000).contains(&terminal_columns) {
-        table.set_width(terminal_columns);
-    }
+    let table_width = rich_columns_total(&all_widths, &kept) - preferred_repo_col + repo_col;
+    table.set_width(table_width as u16);
 
     let bold = |s: &str| {
         Cell::new(s)
@@ -13620,7 +13541,7 @@ mod tests {
     /// ADDED 2026-11-20: between the floor and the full width the rich
     /// table hides columns in RICH_DROP_ORDER instead of the report falling
     /// back to the compact table. Every width renders single-line rows at
-    /// exactly the terminal width, and the never-dropped columns survive.
+    /// or below the terminal width, and the never-dropped columns survive.
     #[test]
     fn rich_table_drops_low_priority_columns_to_fit() {
         let mut row = make_activity_row("5 minutes ago", 3, 0, "OK");
@@ -13631,9 +13552,8 @@ mod tests {
             let lines: Vec<String> = rendered.lines().map(str::to_owned).collect();
             assert_eq!(lines.len(), 5, "wrapped rows at {width}: {rendered}");
             for line in &lines {
-                assert_eq!(
-                    unicode_width::UnicodeWidthStr::width(line.as_str()),
-                    usize::from(width),
+                assert!(
+                    unicode_width::UnicodeWidthStr::width(line.as_str()) <= usize::from(width),
                     "line width at {width}: {rendered}"
                 );
             }
@@ -13685,12 +13605,12 @@ mod tests {
             let rendered = build_repos_rich_table(&rows, false, width).to_string();
             let lines: Vec<_> = rendered.lines().collect();
             assert_eq!(lines.len(), 6, "wrapped rows at {width}: {rendered}");
-            for line in &lines {
-                assert_eq!(
-                    unicode_width::UnicodeWidthStr::width(*line),
-                    usize::from(width)
-                );
-            }
+            let table_width = unicode_width::UnicodeWidthStr::width(lines[0]);
+            assert!(table_width <= usize::from(width));
+            assert!(table_width < 200, "unused columns expanded the table");
+            assert!(lines
+                .iter()
+                .all(|line| unicode_width::UnicodeWidthStr::width(*line) == table_width));
             assert!(lines[0].starts_with('╭'));
             assert!(lines[5].ends_with('╯'));
             assert!(lines[3].contains("STALLED") && lines[3].contains("platform"));
@@ -15519,44 +15439,24 @@ mod tests {
     }
 
     #[test]
-    fn test_inline_legend_explains_unknown_push_and_mirrors_without_overflow() {
-        for width in [60, 80, 120, 160, 220] {
-            let lines = legend_panel_lines("READING THIS TABLE", repos_inline_legend_rows(), width);
-            assert!(lines
-                .iter()
-                .all(|line| unicode_width::UnicodeWidthStr::width(line.as_str()) == width));
-            let text = lines
-                .iter()
-                .filter_map(|line| {
-                    line.strip_prefix("│ ")?
-                        .split_once(" │ ")?
-                        .1
-                        .strip_suffix(" │")
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            for key in [
-                "FAIL",
-                "last recorded",
-                "configured upstream",
-                "local tracking refs",
-                "publishing and retrying",
-                "stalled, blocked and unknown",
-                "Inspection failures are listed above the table",
-                "own ≥2 GiB",
-                "pending push flagged over GitHub’s 2 GiB limit",
-                "--deep",
-            ] {
-                // Wrapping can separate words but must preserve all explanations.
-                assert!(text.contains(key), "missing {key} at width {width}");
-            }
+    fn test_full_legend_preserves_summary_and_diagnostic_help() {
+        let text = legend_display_lines(80)
+            .iter()
+            .flat_map(|line| line.trim_matches('│').split('│').skip(1))
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ");
+        for key in [
+            "PAUSED",
+            "publishing and retrying",
+            "stalled, blocked and unknown",
+            "Inspection failures are listed above the table",
+            "Most commits missing from any configured mirror",
+            "own ≥2 GiB",
+            "--deep",
+        ] {
+            assert!(text.contains(key), "missing {key}: {text}");
         }
-        let full = legend_display_lines(80).join("\n");
-        assert!(
-            full.contains("PAUSED"),
-            "blank-label explanations must not disappear"
-        );
     }
 
     #[test]
