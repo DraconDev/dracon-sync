@@ -3663,7 +3663,7 @@ fn repos_legend_rows() -> &'static [(&'static str, &'static str)] {
         ),
         (
             "ACTIVITY",
-            "Fresh scheduler evidence, not last commit age: queued = reserved/eligible (including unstarted inspections); working = started worker; retrying = owned cancellation or a live cooldown",
+            "Fresh scheduler evidence: queued = reserved/eligible (including unstarted inspections); working = started worker; publishing = tip has yet to reach the remotes; retrying = owned cancellation or a live cooldown",
         ),
         // v0.113.87: `⏸️ frozen` replaces `🟡 waiting` on every PENDING
         // row while the daemon is frozen — the queue is not moving
@@ -3688,7 +3688,7 @@ fn repos_legend_rows() -> &'static [(&'static str, &'static str)] {
         ("", ""),
         (
             "PUSH",
-            "Last daemon-recorded push result + observation age: ✅ OK · ❌ FAIL · — unknown. Historical OK never proves current changes published. REF AGE is upstream commit age, NOT push time. 🩹 current history issue · 🔑 token missing.",
+            "Last recorded push result or newer confirmed origin push, with age: ✅ OK · ❌ FAIL · — unknown. Historical OK never proves current changes published. REF AGE is upstream commit age. 🩹 current history issue · 🔑 token missing.",
         ),
         (
             "OWNER",
@@ -13636,6 +13636,18 @@ mod tests {
                 "single-line header style: {rendered}"
             );
         }
+    }
+
+    #[test]
+    fn rich_table_uses_extra_width_for_requested_full_paths() {
+        let mut row = make_activity_row("5 minutes ago", 0, 0, "OK");
+        row.repo = "/tmp/parent-directory/another-directory/long-repository-name".into();
+        let rows = [row];
+        let wide = build_repos_rich_table(&rows, true, 240).to_string();
+        assert!(wide.contains(&rows[0].repo), "{wide}");
+        let short = build_repos_rich_table(&rows, false, 240).to_string();
+        assert!(short.contains("long-repository-name"), "{short}");
+        assert!(!short.contains("parent-directory"), "{short}");
     }
 
     #[test]
