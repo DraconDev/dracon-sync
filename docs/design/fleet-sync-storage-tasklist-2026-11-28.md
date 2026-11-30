@@ -49,3 +49,10 @@
 - [x] Prepare a forward-only browser design-evidence PNG pilot after writer. The seven-day audit found about 733 MiB of ordinary PNG blob churn, with Adblock Pro design evidence the most frequently changed group.
   - The first scoped rule matches 38 paths and 8.69 MiB at the audited published tip. A scratch pilot verified one 104,833-byte PNG and recorded its exact path and hash.
   - The published screenshot changed after the first pilot. The refreshed local candidate converts the same path, and Git LFS restored all 71,749 bytes of the new published blob exactly.
+
+## Writer storage rollout, 2026-11-30
+
+- [x] Reclaim the verified Writer spools. The bounded pass removed all 68 from the preview plus 20 that qualified during the apply. The 88 directories occupied 3.02 GiB. The pass preserved 319 that failed proof and deferred 1,448.
+- [ ] Publish the two-file LFS pilot via the normal Writer daemon path. The reviewed 152,780-byte EPUB and 545,591-byte cover both restored from GitHub LFS into an empty cache before activating the two path-specific attributes. Verify the committed pointers on GitHub and repeat the restore.
+- [ ] Review enrollment of future generated EPUBs and covers after the pilot. At the measured tracking tip, 5,267 paths in scope referred to 5.05 GiB of distinct raw blobs. Use this inventory to budget LFS storage and validate the generator and fresh checkouts before widening the two pilot rules.
+- [ ] Prepare a separate historical cutover. Writer's published main history occupies about 10.8 GiB in the existing Git representation, including 7.4 GiB of EPUB and JPEG blobs. Record current forge refs and verified LFS objects, restore a private history archive independently, then build and measure a lightweight checkout away from the nearly full live disk. Record the old-to-new ref mapping and rollback before selecting a cutover. See the [historical migration procedure](historical-storage-migration-2026-11-17.md#proposed-separate-archival-and-cutover-operation).
