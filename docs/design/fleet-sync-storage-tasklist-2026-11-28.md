@@ -39,7 +39,7 @@
 
 - [x] Audit all 41 repository tips and recent asset intake. `ai-auto-video` is the first candidate for existing large media. The scratch conversion verified 11 pointers and their restored hashes across 519.5 MiB of media.
 - [x] Make Git LFS available on the daemon's existing PATH. Local tests produced canonical pointers and restored original bytes for generated writer EPUBs and covers and for browser design evidence PNGs.
-- [ ] Publish the verified video files through the existing GitHub LFS endpoint after approval of the exact files, then confirm retrieval from a fresh cache.
+- [x] Publish the 11 reviewed Video files through the existing GitHub LFS endpoint. Commit `8418931b` reached GitHub main through the existing hooks after adding the exact hash/path pairs to the repository's local LFS review list. All 11 committed pointers restored from an empty cache and matched the approved SHA-256 digests.
   - Separately verified all seven LFS objects already on video’s published `main` by fetching into an empty cache and comparing each payload with its pointer SHA-256.
   - Prepared a fast-forward candidate from the audited published tip. Its diff contains the exact 11 pointer replacements and their path-specific attributes. All 11 cached payloads matched their reviewed size and SHA-256.
   - Refreshed the candidate after video `main` advanced. The same 11 paths, Git blobs, and payload hashes verified against the new parent.
