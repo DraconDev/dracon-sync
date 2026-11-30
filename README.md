@@ -3,8 +3,7 @@
 Dracon Sync automatically commits changes in selected Git repositories and can
 push those commits to an existing remote and optional mirrors. Run it once or
 keep it running in the background. Commit messages summarize the diff using
-file names and counts. The daemon needs Git credentials for the destinations
-you enable.
+file names and counts. Authenticated destinations use your Git credentials.
 
 Use it for workspaces where frequent local commits are useful, such as personal
 projects, notes, or agent-assisted development. Start with a single repository
@@ -38,8 +37,9 @@ from its root. The standalone build puts the binary at `target/release/dracon-sy
    ```
 
 3. Save this TOML, substituting the absolute path to your checkout. The
-   example commits eligible tracked changes locally. It keeps pulls, pushes,
-   new-file auto-staging, and lifecycle automation off while you get started.
+   example stages eligible tracked changes and commits locally. Review anything
+   already in the index as well. It keeps pulls, pushes, new-file auto-staging,
+   and extra repository automation off while you get started.
 
    ```toml
    watch_roots = ["/home/you/projects/sync-sandbox"]
@@ -69,7 +69,7 @@ from its root. The standalone build puts the binary at `target/release/dracon-sy
    dracon-sync config validate
    dracon-sync status
    dracon-sync repos --summary
-   dracon-sync sync-now /home/you/projects/sync-sandbox --dry-run
+   git -C /home/you/projects/sync-sandbox diff --stat HEAD
    dracon-sync sync-now /home/you/projects/sync-sandbox
    git -C /home/you/projects/sync-sandbox show --stat HEAD
    ```
