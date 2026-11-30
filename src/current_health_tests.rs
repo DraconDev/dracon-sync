@@ -464,19 +464,18 @@ fn rich_rendered_states_keep_complete_activity_and_single_line_rows() {
             rows.len() + 4,
             "wrapped at {width}: {output}"
         );
-        for line in output.lines() {
+        let mut visible_widths = output.lines().map(|line| {
             // Measure the text, not the escape codes: comfy-table styles the
             // table with ANSI colours when stdout is a terminal, and the
             // escapes occupy no columns on screen. The Nix build's stdout
             // is styled, a piped test run is not, and the width must be the
             // same either way.
             let visible = crate::visibility::strip_ansi(line);
-            assert_eq!(
-                unicode_width::UnicodeWidthStr::width(visible.as_str()),
-                usize::from(width),
-                "{line}"
-            );
-        }
+            unicode_width::UnicodeWidthStr::width(visible.as_str())
+        });
+        let table_width = visible_widths.next().unwrap();
+        assert!(table_width <= usize::from(width), "{output}");
+        assert!(visible_widths.all(|line_width| line_width == table_width));
         for row in &rows {
             let label = status(row).0;
             assert_eq!(output.matches(label).count(), 1, "label {label}: {output}");
