@@ -4433,9 +4433,9 @@ mod tests {
         );
         assert_eq!(
             crate::daemon::MAX_INFLIGHT_CLASSIFICATION_JOBS,
-            2,
-            "filter-aware diff + one warden decrypt per changed file is ~10x \
-             a status walk, so it gets half the slots"
+            1,
+            "filter-aware diff retains the complete path set, so only one \
+             large classification may run before MemoryHigh admission closes"
         );
         // The expensive pipeline gets fewer slots than the cheap one —
         // that relationship is carried by the two pinned values above, so
