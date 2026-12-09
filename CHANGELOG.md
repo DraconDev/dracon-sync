@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > is the canonical record.
 
 ## [Unreleased]
+## [0.114.1] - 2026-12-09
 ## [0.114.0] - 2026-11-29
 
 ### Added
