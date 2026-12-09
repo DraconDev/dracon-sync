@@ -321,7 +321,12 @@ fn status_retry_ready(until: Option<&Instant>, now: Instant) -> bool {
 /// `git diff` that runs warden's clean filter (one `age` decrypt
 /// subprocess per changed file) plus an untracked listing. Lower cap
 /// than status because per-job cost is an order of magnitude higher.
-const MAX_INFLIGHT_CLASSIFICATION_JOBS: usize = 2;
+// A classification retains the complete filter-aware diff and untracked-path
+// result until the scheduler collects it. Two giant repositories classified at
+// once can consume the daemon's entire MemoryHigh budget before the pressure
+// brake observes the cgroup. Keep this deliberately serial; status probing and
+// publication remain independently pipelined.
+const MAX_INFLIGHT_CLASSIFICATION_JOBS: usize = 1;
 
 /// Bound on concurrent `sync_repo` executions (FIXED 2026-10-03,
 /// audit R4-SC-03): the configured `sem_max_concurrent_sync`,

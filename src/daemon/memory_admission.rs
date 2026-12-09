@@ -15,8 +15,17 @@ struct Admission {
 }
 
 impl Admission {
-    fn observe(&mut self, now: Instant, available: Option<f64>, stall: Option<f64>) {
-        if available.is_some_and(|pct| pct <= 8.0) || stall.is_some_and(|pct| pct >= 10.0) {
+    fn observe(
+        &mut self,
+        now: Instant,
+        available: Option<f64>,
+        stall: Option<f64>,
+        near_memory_high: bool,
+    ) {
+        if near_memory_high
+            || available.is_some_and(|pct| pct <= 8.0)
+            || stall.is_some_and(|pct| pct >= 10.0)
+        {
             self.held = true;
             self.calm_since = None;
         } else if self.held {
@@ -74,6 +83,28 @@ fn read_full_stall(path: &Path) -> Option<f64> {
     full_stall(&std::fs::read_to_string(path).ok()?)
 }
 
+/// Keep new expensive work out of the daemon cgroup before systemd reaches
+/// `MemoryHigh`. The external memory guard is the last-resort circuit breaker;
+/// this earlier brake lets existing Git work drain instead of freezing the
+/// whole daemon after the limit has already been crossed.
+fn memory_near_high(path: Option<&Path>) -> bool {
+    let Some(dir) = path.and_then(Path::parent) else {
+        return false;
+    };
+    let parse = |name: &str| {
+        std::fs::read_to_string(dir.join(name))
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    };
+    let (current, high) = match (parse("memory.current"), parse("memory.high")) {
+        (Some(current), Some(high)) if high > 0 => (current, high),
+        _ => return false,
+    };
+    current.saturating_mul(100) >= high.saturating_mul(80)
+}
+
 static ADMISSION: Mutex<Admission> = Mutex::new(Admission {
     held: false,
     last_sample: None,
@@ -103,7 +134,9 @@ pub(crate) fn held() -> bool {
         // The memory guard attributes pressure to this cgroup before braking
         // the daemon. Follow the same rule here. Host PSI is only a fallback
         // when cgroup-local pressure is unavailable.
-        let stall = local_pressure_path()
+        let local_pressure = local_pressure_path();
+        let near_memory_high = memory_near_high(local_pressure);
+        let stall = local_pressure
             .and_then(read_full_stall)
             .or_else(|| read_full_stall(Path::new("/proc/pressure/memory")));
         // A readable daemon-cgroup PSI sample attributes pressure locally.
@@ -116,10 +149,10 @@ pub(crate) fn held() -> bool {
             host_available
         };
         let was_held = admission.held;
-        admission.observe(now, available, stall);
+        admission.observe(now, available, stall, near_memory_high);
         if was_held != admission.held {
             if admission.held {
-                eprintln!("scheduler: memory pressure holding new uploads and inspections (available={available:?}%, full stall={stall:?}%)");
+                eprintln!("scheduler: memory pressure holding new uploads and inspections (available={available:?}%, full stall={stall:?}%, near_memory_high={near_memory_high})");
             } else {
                 eprintln!(
                     "scheduler: memory pressure cleared; resuming upload and inspection admission"
@@ -194,16 +227,26 @@ mod tests {
     fn pressure_enters_immediately_and_requires_continuous_calm_to_release() {
         let mut admission = Admission::default();
         let now = Instant::now();
-        admission.observe(now, Some(40.0), Some(10.0));
+        admission.observe(now, Some(40.0), Some(10.0), false);
         assert!(admission.held);
-        admission.observe(now, Some(12.0), Some(1.0));
-        admission.observe(now + Duration::from_secs(20), Some(9.0), Some(1.0));
-        admission.observe(now + Duration::from_secs(30), Some(12.0), Some(1.0));
+        admission.observe(now, Some(12.0), Some(1.0), false);
+        admission.observe(now + Duration::from_secs(20), Some(9.0), Some(1.0), false);
+        admission.observe(now + Duration::from_secs(30), Some(12.0), Some(1.0), false);
         assert!(admission.held);
-        admission.observe(now + Duration::from_secs(60), Some(12.0), Some(1.0));
+        admission.observe(now + Duration::from_secs(60), Some(12.0), Some(1.0), false);
         assert!(!admission.held);
-        admission.observe(now + Duration::from_secs(62), Some(7.0), None);
+        admission.observe(now + Duration::from_secs(62), Some(7.0), None, false);
         assert!(admission.held);
+    }
+
+    #[test]
+    fn near_memory_high_requires_finite_high_and_uses_an_early_brake() {
+        let now = Instant::now();
+        let mut admission = Admission::default();
+        admission.observe(now, Some(50.0), Some(0.0), true);
+        assert!(admission.held);
+        admission.observe(now + Duration::from_secs(60), Some(50.0), Some(0.0), false);
+        assert!(!admission.held);
     }
 
     #[test]
