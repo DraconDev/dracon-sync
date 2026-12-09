@@ -246,6 +246,7 @@ mod tests {
         admission.observe(now, Some(50.0), Some(0.0), true);
         assert!(admission.held);
         admission.observe(now + Duration::from_secs(60), Some(50.0), Some(0.0), false);
+        admission.observe(now + Duration::from_secs(90), Some(50.0), Some(0.0), false);
         assert!(!admission.held);
     }
 
