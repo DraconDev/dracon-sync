@@ -11050,9 +11050,31 @@ pub(crate) async fn run_daemon(
             // permitted, in-progress round as a possible failure — and that
             // alarm is what sent the coding agents into a hand-verification
             // loop against a daemon that was publishing normally.
+            // CHANGED 2026-12-08 (stale-alert fix): activity is an in-memory
+            // observation and can retain an old ahead_since while a late
+            // worker result or remote refresh catches up. Revalidate only the
+            // ref comparison before putting a repo in the desktop issue
+            // summary. This is cheap and does not classify the worktree or
+            // start a push.
+            let verified_ahead = if entry.ahead_count > 0 {
+                match crate::sync::count_ahead_commits(repo).await {
+                    Ok(count) => count,
+                    Err(error) => {
+                        veprintln!(
+                            2,
+                            "🐛 {} stuck-ahead revalidation unavailable: {error:#}",
+                            repo.display()
+                        );
+                        0
+                    }
+                }
+            } else {
+                0
+            };
             let ahead_threshold =
-                stuck_ahead_threshold(policy.push_op_timeout_secs, entry.ahead_count);
-            if !scheduler_evidence::publication_admitted_or_waiting(repo)
+                stuck_ahead_threshold(policy.push_op_timeout_secs, verified_ahead);
+            if verified_ahead > 0
+                && !scheduler_evidence::publication_admitted_or_waiting(repo)
                 && sustained_threshold_met(entry.ahead_since, notification_now, ahead_threshold)
             {
                 // ADDED 2026-09-20 (v0.113.83): while the repo is
@@ -11088,7 +11110,7 @@ pub(crate) async fn run_daemon(
                         // been non-empty, and the budget the daemon gave this
                         // round. "push may be failing" alone sent readers (and
                         // agents) to re-verify a push that was merely slow.
-                        let queued = entry.ahead_count;
+                        let queued = verified_ahead;
                         let waited = entry
                             .ahead_since
                             .map(|since| notification_now.duration_since(since).as_secs())
