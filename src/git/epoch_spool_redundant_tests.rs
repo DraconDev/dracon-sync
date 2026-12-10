@@ -956,7 +956,7 @@ fn expire_cooldown(repo: &Path) {
 
 async fn reap_one(repo: &Path) -> usize {
     expire_cooldown(repo);
-    reap_limited(repo, 1, 30, 1, true, false).await
+    reap_limited(repo, 1, 30, 1, true, false, true).await
 }
 
 /// A second spool of the same fixture repository, provably redundant.
