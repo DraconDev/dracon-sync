@@ -1211,6 +1211,7 @@ async fn remove_if_redundant(
     floor: std::time::Duration,
     timeout: u64,
     apply: bool,
+    aggressive: bool,
     history: &mut Option<std::result::Result<PublishedHistory, String>>,
 ) -> Result<Option<Removal>> {
     // Quiescence: the producer fence plus an identity-bound settled marker.
@@ -1219,7 +1220,7 @@ async fn remove_if_redundant(
         .proves_inactivity()
         .context("source inactivity is not proven")?;
     ensure!(!protected(spool), "preserve-marked source");
-    only_known_files(spool, published, width)?;
+    let opaque = only_known_files(spool, published, width, aggressive)?;
 
     let index = spool.join("index");
     ensure!(index.is_file(), "spool has no index to compare");
@@ -1379,12 +1380,18 @@ async fn remove_if_redundant(
         .proves_inactivity()
         .context("source inactivity changed during verification")?;
 
+    let rescued_opaque = if apply {
+        rescue_opaque_producer_files(gitdir, spool, &opaque)?
+    } else {
+        None
+    };
     let intent = serde_json::json!({
         "version": 1,
         "phase": "redundant-authorized-not-yet-removed",
         "spool_path_bytes": spool.as_os_str().as_encoded_bytes(),
         "objects": universe.len(),
         "published_ref_bytes": reference.as_bytes(),
+        "rescued_opaque_path_bytes": rescued_opaque.as_ref().map(|path| path.as_os_str().as_encoded_bytes()),
         "verified_unix_seconds": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs(),
@@ -1394,6 +1401,7 @@ async fn remove_if_redundant(
         return Ok(Some(Removal {
             objects: universe.len(),
             reference,
+            rescued_opaque: None,
         }));
     }
     append_ledger(gitdir, &intent)?;
@@ -1404,6 +1412,7 @@ async fn remove_if_redundant(
     Ok(Some(Removal {
         objects: universe.len(),
         reference,
+        rescued_opaque,
     }))
 }
 
@@ -1412,12 +1421,22 @@ async fn remove_if_redundant(
 /// The route is additive: it never calls the qualified reclaim transaction and
 /// never widens age-only deletion authority. Age only schedules the scan.
 pub(super) async fn reap(repo: &Path, max_age_secs: u64, op_timeout_secs: u64) -> usize {
+    reap_with_mode(repo, max_age_secs, op_timeout_secs, false).await
+}
+
+pub(super) async fn reap_with_mode(
+    repo: &Path,
+    max_age_secs: u64,
+    op_timeout_secs: u64,
+    aggressive: bool,
+) -> usize {
     reap_limited(
         repo,
         max_age_secs,
         op_timeout_secs,
         MAX_REDUNDANT_SPOOLS_PER_PASS,
         true,
+        aggressive,
     )
     .await
 }
@@ -1431,12 +1450,22 @@ pub(super) async fn reap(repo: &Path, max_age_secs: u64, op_timeout_secs: u64) -
 /// flock on the existing owner file that a real pass takes. It bypasses the
 /// cooldown and records no refusal memo.
 pub(super) async fn preview(repo: &Path, max_age_secs: u64, op_timeout_secs: u64) -> usize {
+    preview_with_mode(repo, max_age_secs, op_timeout_secs, false).await
+}
+
+pub(super) async fn preview_with_mode(
+    repo: &Path,
+    max_age_secs: u64,
+    op_timeout_secs: u64,
+    aggressive: bool,
+) -> usize {
     reap_limited(
         repo,
         max_age_secs,
         op_timeout_secs,
         MAX_REDUNDANT_SPOOLS_PER_PASS,
         false,
+        aggressive,
     )
     .await
 }
@@ -1449,6 +1478,7 @@ async fn reap_limited(
     op_timeout_secs: u64,
     limit: usize,
     apply: bool,
+    aggressive: bool,
 ) -> usize {
     let seconds = op_timeout_secs.clamp(30, 600);
     let floor = std::time::Duration::from_secs(if max_age_secs == 0 {
@@ -1557,6 +1587,7 @@ async fn reap_limited(
                 floor,
                 seconds,
                 apply,
+                aggressive,
                 &mut history,
             )
             .await
@@ -1564,11 +1595,15 @@ async fn reap_limited(
                 Ok(Some(removal)) => {
                     removed += 1;
                     eprintln!(
-                        "🧹 {}: redundant epoch spool {} {verb}; {} object(s) proven published by {}",
+                        "🧹 {}: redundant epoch spool {} {verb}; {} object(s) proven published by {}{}",
                         repo.display(),
                         spool.display(),
                         removal.objects,
-                        removal.reference
+                        removal.reference,
+                        removal.rescued_opaque.as_ref().map_or_else(
+                            String::new,
+                            |path| format!("; opaque producer data rescued at {}", path.display())
+                        )
                     );
                 }
                 Ok(None) => {}

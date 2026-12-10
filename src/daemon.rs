@@ -10981,10 +10981,11 @@ pub(crate) async fn run_daemon(
                         policy.stage_op_timeout_secs,
                     )
                     .await;
-                    crate::git::reap_redundant_spools(
+                    crate::git::reap_redundant_spools_with_mode(
                         &repo,
                         policy.epoch_spool_max_age_secs,
                         policy.stage_op_timeout_secs,
+                        policy.aggressive_epoch_spool_reclaim,
                     )
                     .await;
                 }));
