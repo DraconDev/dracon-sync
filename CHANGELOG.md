@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > is the canonical record.
 
 ## [Unreleased]
+
+### Fixed
+
+- Post-commit freshness-hook failures are now advisory after the commit ref is published. A stale build no longer creates false pending publication work or retains a full-tree epoch spool; the warning remains visible for the repository's freshness dimension.
+
 ## [0.114.2] - 2026-12-10
 
 ### Changed

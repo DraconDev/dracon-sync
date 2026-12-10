@@ -611,17 +611,19 @@ impl Epoch {
             drop(lock);
             // Native post-commit runs after publication and does not control its
             // success. A failing hook remains diagnostic and pending follow-up.
-            let post_failed = if let Err(error) =
+            if let Err(error) =
                 run_configured_hook(repo, "post-commit", &[], policy.stage_op_timeout_secs).await
             {
+                // The ref update above is the commit/publication boundary.
+                // A post-commit freshness hook runs after that boundary and
+                // cannot make the commit unpublished. Keep this as an
+                // advisory dimension so stale-build checks do not create a
+                // false pending publication or retain a fresh full-tree spool.
                 eprintln!(
-                    "⚠️ {} post-commit failed AFTER epoch publication: {error:#}",
+                    "⚠️ {} post-commit freshness warning AFTER epoch publication: {error:#}",
                     repo.display()
                 );
-                true
-            } else {
-                false
-            };
+            }
             let after = StagedIntentSnapshot::capture(repo, deadline).await?;
             let child = crate::git::spawn_git_command_cancellable_stdin(
                 repo,
@@ -652,7 +654,6 @@ impl Epoch {
             };
             let branch_changed = reference(repo).await? != self.reference;
             let pending = lock_retained
-                || post_failed
                 || branch_changed
                 || !after.changed.is_empty()
                 || !status.success()
@@ -682,8 +683,9 @@ impl Epoch {
         // Refusals and conflicts retain their diagnostic source.
         //
         // `pending` deliberately does NOT block the release: an unstaged
-        // edit, untracked file or post-commit hook failure is follow-up work
-        // for the NEXT epoch, which allocates its own fresh spool.
+        // edit or untracked file is follow-up work for the NEXT epoch, which
+        // allocates its own fresh spool. A post-commit freshness warning is
+        // advisory after the ref update and is intentionally not pending.
         if published || result.is_err() {
             self.release_spool_if_lossless(repo).await;
         }
@@ -1953,6 +1955,67 @@ mod tests {
     #[tokio::test]
     async fn private_staging_foreign_child_is_not_a_prefix_waiver() {
         refused_install_preserves_actual_and_pack(true).await;
+    }
+
+    #[tokio::test]
+    async fn failing_post_commit_freshness_hook_is_advisory_after_publication() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, mut policy) = fixture().await;
+        let _qualified_fixture = crate::git::allow_reclaim_in_fixture(&root).unwrap();
+        let repo = root.path();
+        policy.auto_commit = true;
+        policy.watch_roots = vec![repo.to_string_lossy().into_owned()];
+        let hooks = repo.join(".git/freshness-hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let post = hooks.join("post-commit");
+        std::fs::write(&post, "#!/bin/sh\nprintf 'STALE: home\\n' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&post, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(
+            repo,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+            None,
+        )
+        .await
+        .unwrap();
+        std::fs::write(repo.join("file"), b"freshness warning is advisory\n").unwrap();
+        let baseline = Epoch::capture(repo, 60).await.unwrap();
+        let staging = Staging::new(repo, baseline).await.unwrap();
+        let retained = staging.directory.clone();
+        run_index_git(
+            repo,
+            &["add", "--", "file"],
+            60,
+            "freshness advisory add",
+            Some(staging.index()),
+        )
+        .await
+        .unwrap();
+        let epoch = staging
+            .finish(repo, &policy, &BTreeSet::new(), false, false)
+            .await
+            .unwrap();
+        let pending = epoch
+            .commit(
+                repo,
+                "freshness advisory fixture",
+                &policy,
+                &BTreeSet::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!pending, "a stale post-commit hook must not create follow-up work");
+        assert_eq!(
+            git(repo, &["show", "HEAD:file"], None)
+                .await
+                .unwrap()
+                .stdout,
+            b"freshness warning is advisory\n"
+        );
+        assert!(
+            !retained.exists(),
+            "a published epoch must release its spool despite an advisory freshness warning"
+        );
     }
 
     #[tokio::test]
