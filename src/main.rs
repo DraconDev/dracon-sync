@@ -1530,9 +1530,10 @@ async fn run_cli(cli: Cli) -> Result<()> {
                             )
                             .await;
                             redundant_total += removed;
-                            if removed == 0 {
-                                break;
-                            }
+                            // Do not stop on a zero-removal pass: it may have
+                            // classified a large refusal set while leaving
+                            // later candidates deferred by the per-pass cap.
+                            // The bounded eight-pass envelope is the stop rule.
                         }
                     }
                 }
