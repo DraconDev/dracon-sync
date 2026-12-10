@@ -451,6 +451,8 @@ async fn assert_failed_pin(daemon: bool) {
     assert_eq!(failure.destination_managed, daemon);
     assert_eq!(failure.failed_tip.as_deref(), Some(attempted.as_str()));
     assert_eq!(failure.consecutive_failures, 1);
+    assert!(crate::daemon::current_publication_failure(&failure, Some(&attempted)));
+    assert!(!crate::daemon::current_publication_failure(&failure, Some(&newer)));
     assert_eq!(
         crate::daemon::stuck_decision(&failure, failure.last_error_at, 1, 300, Some(&newer)),
         crate::daemon::StuckDecision::Retry,

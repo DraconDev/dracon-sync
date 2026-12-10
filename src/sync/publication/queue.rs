@@ -429,7 +429,7 @@ pub(in crate::sync) async fn upload(
     let mut updated = queue.clone();
     let mut attempted = false;
     let mut degraded = false;
-    let mut failed = false;
+    let mut failed_targets = BTreeSet::new();
     let mut interrupted = None;
     while let Some((name, leg)) = pending.next().await {
         match leg {
@@ -454,7 +454,7 @@ pub(in crate::sync) async fn upload(
             }
             Leg::Attempted(target, Err(error)) => {
                 attempted = true;
-                failed = true;
+                failed_targets.insert(target.object_id().to_owned());
                 let error = crate::ownership::redact_url_credentials(&format!("{error:#}"));
                 eprintln!(
                     "⚠️ {} publication to {name} failed: {error}",
@@ -483,7 +483,8 @@ pub(in crate::sync) async fn upload(
     drop(pending);
     plan.remote_failures = failures;
     plan.queue = Some(updated);
-    if !failed {
+    plan.failed_targets = failed_targets;
+    if plan.failed_targets.is_empty() {
         if let Some(error) = interrupted {
             return Err(error);
         }
@@ -492,7 +493,7 @@ pub(in crate::sync) async fn upload(
         return Ok(PushReport::AllPaused);
     }
     Ok(PushReport::Attempted {
-        ok: !failed,
+        ok: plan.failed_targets.is_empty(),
         degraded,
     })
 }
@@ -649,6 +650,7 @@ mod tests {
             attached_branch: Some("main".to_owned()),
             queue,
             remote_failures: HashMap::new(),
+            failed_targets: BTreeSet::new(),
         };
         let policy: SyncPolicy = toml::from_str("push_retries = 1").unwrap();
         let report = Box::pin(upload(repo, &policy, &mut plan, |_| None, &HashSet::new())).await;

@@ -1735,7 +1735,8 @@ pub(crate) struct StuckRepoEntry {
     /// Now the entry persists and this field throttles attempts.
     #[serde(default)]
     pub(crate) last_retry_at: u64,
-    /// Tip (`HEAD`) that was being pushed when the failure was recorded.
+    /// Exact attempted commit for the last failure, if it can be attributed
+    /// to one commit. Never infer this from HEAD after an upload.
     ///
     /// ADDED 2026-11-01: the retry budget counts consecutive failures for ONE
     /// revision. Live incident: browser-extensions-shared exhausted its budget
@@ -1942,7 +1943,7 @@ pub(crate) fn stuck_ahead_covered_by_pause(consecutive_failures: u32, max_retrie
 
 /// A failed attempt on a different (or unverified) revision is history,
 /// not evidence that the current ahead tip has failed to publish.
-fn current_publication_failure(info: &StuckRepoEntry, tip: Option<&str>) -> bool {
+pub(crate) fn current_publication_failure(info: &StuckRepoEntry, tip: Option<&str>) -> bool {
     info.last_error_at > 0 && tip.is_some() && info.failed_tip.as_deref() == tip
 }
 
@@ -2827,7 +2828,7 @@ mod tests {
         // --- FilterOnly -> ApplyOutcome::Success (cooldown set) ---
         // R3-L12: a pre-existing stuck entry (in-memory AND on disk)
         // must be cleared, matching the Success contract.
-        record_push_failure(&repo, "stale stuck entry");
+        record_push_failure(&repo, None, "stale stuck entry");
         stuck_push_repos.insert(repo.clone(), load_stuck_push_repos()[&repo].clone());
         let outcome = apply_outcome(
             &repo,
@@ -4159,7 +4160,7 @@ mod tests {
                 s.spawn(move || {
                     b.wait();
                     for _ in 0..5 {
-                        record_push_failure(&r, "race probe");
+                        record_push_failure(&r, None, "race probe");
                     }
                 });
             }
@@ -4196,7 +4197,7 @@ mod tests {
             Some(&mut old_failures),
         );
         assert!(!old_result.unwrap());
-        record_push_failure(&repo, &old_failures["origin"].last_error);
+        record_push_failure(&repo, None, &old_failures["origin"].last_error);
         assert_eq!(load_stuck_push_repos()[&repo].consecutive_failures, 1);
         record_push_success(&repo);
         assert!(load_stuck_push_repos().is_empty());
@@ -4216,7 +4217,7 @@ mod tests {
         assert!(failures.is_empty());
         assert!(load_stuck_push_repos().is_empty());
         // Cancellation must also leave an existing genuine failure unchanged.
-        record_push_failure(&repo, "Connection refused");
+        record_push_failure(&repo, None, "Connection refused");
         let before = load_stuck_push_repos()[&repo].clone();
         record_push_attempt_error(&repo, &error);
         let after = load_stuck_push_repos();
@@ -4252,7 +4253,7 @@ mod tests {
         assert!(!result.unwrap());
         assert_eq!(failures.len(), 1);
         assert_eq!(failures["origin"].consecutive, 1);
-        record_push_failure(&repo, &failures["origin"].last_error);
+        record_push_failure(&repo, None, &failures["origin"].last_error);
         assert_eq!(load_stuck_push_repos()[&repo].consecutive_failures, 1);
         // Text from a remote is not proof of cancellation.
         let spoof = anyhow::anyhow!("join error: task 50 was cancelled");
@@ -4280,12 +4281,12 @@ mod tests {
         // Ensure clean state
         let _ = crate::daemon::unstuck_repo(&repo);
 
-        record_push_failure(&repo, "permission denied");
+        record_push_failure(&repo, None, "permission denied");
         let info = get_stuck_push_info(&repo).expect("entry should exist");
         assert_eq!(info.consecutive_failures, 1);
         assert_eq!(info.last_error, "permission denied");
 
-        record_push_failure(&repo, "connection timeout");
+        record_push_failure(&repo, None, "connection timeout");
         let info = get_stuck_push_info(&repo).expect("entry should still exist");
         assert_eq!(info.consecutive_failures, 2);
         assert_eq!(info.last_error, "connection timeout");
@@ -5046,8 +5047,8 @@ mod tests {
         let _ = crate::daemon::unstuck_repo(&repo);
 
         // First record some failures
-        record_push_failure(&repo, "err 1");
-        record_push_failure(&repo, "err 2");
+        record_push_failure(&repo, None, "err 1");
+        record_push_failure(&repo, None, "err 2");
         assert!(get_stuck_push_info(&repo).is_some());
 
         // Now record success
@@ -5074,6 +5075,7 @@ mod tests {
 
         record_push_failure(
             &repo,
+            None,
             "fatal: unable to access 'https://user:sup3rsecret@github.com/a/b.git/': connection refused",
         );
         let info = get_stuck_push_info(&repo).expect("entry should exist");
@@ -5115,7 +5117,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        record_push_failure(&repo, "first err");
+        record_push_failure(&repo, None, "first err");
         let after = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -6282,9 +6284,9 @@ fn test_record_push_failure_accumulates_across_calls() {
         state_dir.path().to_string_lossy().as_ref(),
     );
     let repo = std::path::Path::new("/tmp/h5-accum-test-repo");
-    record_push_failure(repo, "fail 1");
-    record_push_failure(repo, "fail 2");
-    record_push_failure(repo, "fail 3");
+    record_push_failure(repo, None, "fail 1");
+    record_push_failure(repo, None, "fail 2");
+    record_push_failure(repo, None, "fail 3");
     let repos = load_stuck_push_repos();
     let entry = repos.get(repo).expect("entry must exist");
     assert_eq!(entry.consecutive_failures, 3);
@@ -6382,6 +6384,28 @@ fn test_stuck_ahead_covered_by_pause_matrix() {
         !stuck_ahead_covered_by_pause(100, 0),
         "never-give-up has no pause"
     );
+}
+
+#[test]
+fn retrying_a_superseded_tip_does_not_relabel_the_failure() {
+    let state = tempfile::tempdir().unwrap();
+    let _state = crate::test_helpers::EnvRestorer::new(
+        "DRACON_SYNC_STATE_DIR",
+        state.path().to_str().unwrap(),
+    );
+    let repo = state.path().join("repo");
+    record_push_failure(&repo, Some("old"), "hook refused old tip");
+    let reset = reset_superseded_push_budget(&repo, Some("new")).unwrap();
+    assert_eq!(reset.consecutive_failures, 0);
+    let saved = get_stuck_push_info(&repo).unwrap();
+    assert!(current_publication_failure(&saved, Some("old")));
+    assert!(!current_publication_failure(&saved, Some("new")));
+    assert_eq!(saved.last_error, "hook refused old tip");
+
+    record_push_failure(&repo, Some("new"), "hook also refused new tip");
+    let saved = get_stuck_push_info(&repo).unwrap();
+    assert!(current_publication_failure(&saved, Some("new")));
+    assert_eq!(saved.consecutive_failures, 1);
 }
 
 #[test]
@@ -6626,6 +6650,8 @@ pub(crate) fn push_error_is_cancellation(error: &anyhow::Error) -> bool {
 
 /// Record only genuine failures; interrupted attempts leave existing state intact.
 pub(crate) fn record_push_attempt_error(repo: &Path, error: &anyhow::Error) {
+    // Errors outside the report of a completed transport have no verified
+    // target. Preserve their backoff/diagnostics without blaming live HEAD.
     if push_error_is_cancellation(error) {
         return;
     }
@@ -6642,10 +6668,10 @@ pub(crate) fn record_push_attempt_error(repo: &Path, error: &anyhow::Error) {
     // two repos → latched pause + tray storm for a self-healed cause).
     if crate::git::is_transient_forge_outage(&msg) || crate::git::is_transient_network_outage(&msg)
     {
-        record_push_transient_outage(repo, &msg);
+        record_push_transient_outage(repo, None, &msg);
         return;
     }
-    record_push_failure(repo, &msg);
+    record_push_failure(repo, None, &msg);
 }
 
 /// Visibility-only ledger upsert for transient forge outages: refreshes the
@@ -6653,7 +6679,7 @@ pub(crate) fn record_push_attempt_error(repo: &Path, error: &anyhow::Error) {
 /// entry keeps the repo on the 5-minute retry throttle (via last_error_at)
 /// and in `stuck-list` output with a truthful cause, but consecutive_failures
 /// never reaches the Exhausted arm on infra alone.
-pub(crate) fn record_push_transient_outage(repo: &Path, error: &str) {
+pub(crate) fn record_push_transient_outage(repo: &Path, failed_tip: Option<&str>, error: &str) {
     let _guard = lock_stuck_ledger();
     push_history::record(repo, false); // R3-L11: serialize ledger RMW.
     let mut repos = load_stuck_push_repos();
@@ -6670,6 +6696,10 @@ pub(crate) fn record_push_transient_outage(repo: &Path, error: &str) {
             failed_tip: None,
             destination_managed: false,
         });
+    if stuck_tip_is_superseded(entry, failed_tip) {
+        entry.consecutive_failures = 0;
+    }
+    entry.failed_tip = failed_tip.map(str::to_owned);
     entry.destination_managed = false;
     entry.last_error = crate::ownership::redact_url_credentials(error);
     entry.last_error_at = now;
@@ -6715,15 +6745,20 @@ pub(crate) fn record_gate_failure_artifact(repo: &Path, error: &str, detail: Opt
     let _ = std::fs::rename(&temp, &path);
 }
 
-pub(crate) fn record_push_failure(repo: &Path, error: &str) {
-    record_push_failure_impl(repo, error, false);
+pub(crate) fn record_push_failure(repo: &Path, failed_tip: Option<&str>, error: &str) {
+    record_push_failure_impl(repo, failed_tip, error, false);
 }
 
-pub(crate) fn record_destination_push_failure(repo: &Path, error: &str) {
-    record_push_failure_impl(repo, error, true);
+pub(crate) fn record_destination_push_failure(repo: &Path, failed_tip: Option<&str>, error: &str) {
+    record_push_failure_impl(repo, failed_tip, error, true);
 }
 
-fn record_push_failure_impl(repo: &Path, error: &str, destination_managed: bool) {
+fn record_push_failure_impl(
+    repo: &Path,
+    failed_tip: Option<&str>,
+    error: &str,
+    destination_managed: bool,
+) {
     let _guard = lock_stuck_ledger();
     push_history::record(repo, false); // R3-L11: serialize ledger RMW.
     let mut repos = load_stuck_push_repos();
@@ -6744,11 +6779,10 @@ fn record_push_failure_impl(repo: &Path, error: &str, destination_managed: bool)
     // has moved since the last recorded failure, the series restarts at 1 so
     // an exhausted budget earned by a superseded revision cannot pause
     // publication of a different one.
-    let current_tip = crate::git::head_tip(repo);
-    if stuck_tip_is_superseded(entry, current_tip.as_deref()) {
+    if stuck_tip_is_superseded(entry, failed_tip) {
         entry.consecutive_failures = 0;
     }
-    entry.failed_tip = current_tip;
+    entry.failed_tip = failed_tip.map(str::to_owned);
     entry.destination_managed = destination_managed;
     entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
     // CHANGED 2026-08-11 (audit LOW): redact embedded URL credentials
@@ -6764,6 +6798,21 @@ fn record_push_failure_impl(repo: &Path, error: &str, destination_managed: bool)
         entry.stuck_since = now;
     }
     save_stuck_push_repos(&repos);
+}
+
+/// Clear the legacy retry budget without making an old error evidence against
+/// the new tip. Re-check the persisted entry under the same lock as writers.
+fn reset_superseded_push_budget(repo: &Path, live_tip: Option<&str>) -> Option<StuckRepoEntry> {
+    let _guard = lock_stuck_ledger();
+    let mut repos = load_stuck_push_repos();
+    let entry = repos.get_mut(repo)?;
+    if entry.destination_managed || !stuck_tip_is_superseded(entry, live_tip) {
+        return None;
+    }
+    entry.consecutive_failures = 0;
+    let reset = entry.clone();
+    save_stuck_push_repos(&repos);
+    Some(reset)
 }
 
 /// Read-only access to the stuck repos map, for the report
@@ -9252,12 +9301,12 @@ pub(crate) async fn run_daemon(
                 );
                 // A superseded tip starts a fresh budget: persist the reset so
                 // the next failure counts 1, not (previous + 1).
-                if stuck_tip_is_superseded(&info, live_tip.as_deref()) {
-                    let mut reset = info.clone();
-                    reset.consecutive_failures = 0;
-                    reset.failed_tip = live_tip.clone();
+                let reset = (info.consecutive_failures > 0
+                    && stuck_tip_is_superseded(&info, live_tip.as_deref()))
+                .then(|| reset_superseded_push_budget(&repo, live_tip.as_deref()))
+                .flatten();
+                if let Some(reset) = reset {
                     stuck_push_repos.insert(repo.clone(), reset);
-                    save_stuck_push_repos(&stuck_push_repos);
                     eprintln!(
                         "🔄 {} was stuck on a superseded revision ({} → {}) — retrying with a fresh budget",
                         repo.display(),

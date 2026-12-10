@@ -21,6 +21,10 @@ pub(crate) struct PublicationPlan {
     /// The owner replaces its map with this after the round, so counters are
     /// only ever written by the publication authority.
     pub(crate) remote_failures: HashMap<String, crate::daemon::RemoteFailInfo>,
+    /// Exact targets whose transport legs failed in this round. A single
+    /// target can be attributed to the repo-level ledger; mixed targets are
+    /// intentionally left unqualified there and remain per-destination.
+    pub(crate) failed_targets: BTreeSet<String>,
 }
 
 /// Plan a round: pin the tip, measure the pushable pack, exclude destinations
@@ -185,6 +189,7 @@ pub(super) async fn plan_publication(
         attached_branch,
         queue,
         remote_failures: planned_failures,
+        failed_targets: BTreeSet::new(),
     })
 }
 

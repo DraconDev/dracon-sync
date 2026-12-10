@@ -5169,8 +5169,7 @@ pub(crate) async fn run_repos_report(
             ..Default::default()
         };
         let failure_matches_tip = stuck_info.as_ref().is_some_and(|entry| {
-            entry.failed_tip.as_deref() == Some(last_hash.as_str())
-                && entry.last_error_at > 0
+            crate::daemon::current_publication_failure(entry, Some(last_hash.as_str()))
                 && health.last_push.as_ref().is_none_or(|push| {
                     !push.succeeded || push.attempted_at < entry.last_error_at
                 })

@@ -2358,6 +2358,13 @@ fn refresh_round<'a>(
     })
 }
 
+struct PublicationRound {
+    report: PushReport,
+    /// Single object shared by all failed legs, not the checkout at completion.
+    failed_tip: Option<String>,
+    destination_managed: bool,
+}
+
 /// Drop local mutation ownership for the duration of a network/hook-bound
 /// upload, and let fresh local commits proceed in the SAME repository while
 /// that upload is still blocked. Only the upload runs concurrently: mirror
@@ -2367,7 +2374,7 @@ async fn run_publication_actor<'a>(
     ctx: &mut SyncContext<'a>,
     has_origin: bool,
     ahead_count: u64,
-) -> Result<PushReport> {
+) -> Result<PublicationRound> {
     // Everything below that reads the checkout happens under local ownership.
     let mut plan = publication::plan_publication(
         ctx.repo,
@@ -2462,7 +2469,13 @@ async fn run_publication_actor<'a>(
         // deferred local work is discovered again by the next dispatch.
         ctx.local_work_deferred = true;
     }
-    ok_report
+    ok_report.map(|report| PublicationRound {
+        report,
+        failed_tip: (plan.failed_targets.len() == 1)
+            .then(|| plan.failed_targets.into_iter().next())
+            .flatten(),
+        destination_managed: plan.queue.is_some(),
+    })
 }
 
 /// Bounded reacquisition of local mutation ownership after an upload. Returns
@@ -2504,6 +2517,7 @@ pub(crate) async fn upload_publication(
     plan: &mut publication::PublicationPlan,
     commit_only: bool,
 ) -> Result<PushReport> {
+    plan.failed_targets.clear();
     if commit_only {
         return Ok(PushReport::AllPaused);
     }
@@ -2633,6 +2647,7 @@ pub(crate) async fn upload_publication(
     // bounds the cost to one gate run for a decided refusal.
     if origin_round_interrupted {
         plan.remote_failures = map;
+        plan.failed_targets.insert(target.object_id().to_owned());
         return Ok(PushReport::Attempted {
             ok: false,
             degraded: false,
@@ -2663,6 +2678,9 @@ pub(crate) async fn upload_publication(
         return Ok(PushReport::AllPaused);
     }
     observe_round_transient_hits(repo, Some(&plan.remote_failures), now_unix, &remote_host);
+    if !mirrors_ok {
+        plan.failed_targets.insert(target.object_id().to_owned());
+    }
     Ok(PushReport::Attempted {
         ok: mirrors_ok,
         degraded: origin_paused || mirror_paused > 0,
@@ -4765,9 +4783,9 @@ async fn stage_commit_and_push(
         // and fresh edits keep committing while hooks/network run.
         let ahead = publication_ahead.unwrap_or(u64::MAX);
         match run_publication_actor(&mut *ctx, has_origin, ahead).await {
-            Ok(PushReport::Attempted {
-                ok: true,
-                degraded: false,
+            Ok(PublicationRound {
+                report: PushReport::Attempted { ok: true, degraded: false },
+                ..
             }) => {
                 if let Err(e) = crate::daemon::refresh_publish_upstream(repo, policy).await {
                     // The publish upstream config is already set by
@@ -4794,16 +4812,16 @@ async fn stage_commit_and_push(
             // v0.113.72 degraded: healthy legs converged but a sick
             // remote is still paused — same treatment (no success-
             // clear, no failure burn; pause memory retained).
-            Ok(PushReport::Attempted {
-                ok: true,
-                degraded: true,
-            })
-            | Ok(PushReport::AllPaused) => {
+            Ok(PublicationRound {
+                report: PushReport::Attempted { ok: true, degraded: true } | PushReport::AllPaused,
+                ..
+            }) => {
                 return Ok(Some(SyncOutcome::PushPaused));
             }
-            Ok(PushReport::Attempted {
-                ok: false,
-                degraded: _,
+            Ok(PublicationRound {
+                report: PushReport::Attempted { ok: false, .. },
+                failed_tip,
+                destination_managed,
             }) => {
                 // CHANGED 2026-07-21 (v0.112.31, audit M1/F3.9):
                 // name the failing remotes in the ledger error so
@@ -4825,14 +4843,14 @@ async fn stage_commit_and_push(
                 // MAX_FAILURES scan-skip and stall commits).
                 if let Some(hosts) =
                     incident_shield_hosts(repo, policy, has_origin, ctx.remote_failures.as_deref())
-                        .filter(|_| !crate::git::push_resources::daemon_publication())
+                        .filter(|_| !destination_managed)
                 {
                     eprintln!(
                         "🛡️ {} push failure shielded by forge incident ({}) — no stuck-budget burn",
                         repo.display(),
                         hosts.join(", ")
                     );
-                    crate::daemon::record_push_transient_outage(repo, &msg);
+                    crate::daemon::record_push_transient_outage(repo, failed_tip.as_deref(), &msg);
                     return Ok(Some(SyncOutcome::PushPaused));
                 }
                 eprintln!("⚠️ push failed for {} (remotes: {})", repo.display(), names);
@@ -4841,11 +4859,11 @@ async fn stage_commit_and_push(
                     // repo's own loop can see which gate refused its push.
                     crate::daemon::record_gate_failure_artifact(repo, &msg, Some(detail));
                 }
-                if crate::git::push_resources::daemon_publication() {
-                    crate::daemon::record_destination_push_failure(repo, &msg);
+                if destination_managed {
+                    crate::daemon::record_destination_push_failure(repo, failed_tip.as_deref(), &msg);
                     return Ok(Some(SyncOutcome::PushPaused));
                 }
-                crate::daemon::record_push_failure(repo, &msg);
+                crate::daemon::record_push_failure(repo, failed_tip.as_deref(), &msg);
                 notify_webhook_persistent_push_failure(policy, repo, &names, &cause);
                 push_failed = true;
             }
@@ -6538,9 +6556,9 @@ async fn handle_ahead_push(ctx: &mut SyncContext<'_>, svc: &GitService) -> Resul
             .max(ahead);
         let has_origin = ctx.has_origin;
         match run_publication_actor(&mut *ctx, has_origin, ahead).await {
-            Ok(PushReport::Attempted {
-                ok: true,
-                degraded: false,
+            Ok(PublicationRound {
+                report: PushReport::Attempted { ok: true, degraded: false },
+                ..
             }) => {
                 crate::daemon::record_push_success(ctx.repo);
                 // ADDED 2026-07-26 (v0.113.1): refresh the upstream
@@ -6555,19 +6573,16 @@ async fn handle_ahead_push(ctx: &mut SyncContext<'_>, svc: &GitService) -> Resul
             // failure (zero attempts failed). Propagate as AllPaused
             // so the caller maps it to PushPaused (retains activity
             // + frozen pause counters, no cooldown).
-            Ok(PushReport::Attempted {
-                ok: true,
-                degraded: true,
+            Ok(PublicationRound {
+                report: PushReport::Attempted { ok: true, degraded: true } | PushReport::AllPaused,
+                ..
             }) => {
                 return Ok(PushReport::AllPaused);
             }
-            // v0.113.69: propagate — zero attempts is not a failure.
-            Ok(PushReport::AllPaused) => {
-                return Ok(PushReport::AllPaused);
-            }
-            Ok(PushReport::Attempted {
-                ok: false,
-                degraded: _,
+            Ok(PublicationRound {
+                report: PushReport::Attempted { ok: false, .. },
+                failed_tip,
+                destination_managed,
             }) => {
                 // CHANGED 2026-07-21 (v0.112.31, audit M1/F3.9):
                 // name the failing remotes in the ledger error.
@@ -6592,14 +6607,14 @@ async fn handle_ahead_push(ctx: &mut SyncContext<'_>, svc: &GitService) -> Resul
                     ctx.has_origin,
                     ctx.remote_failures.as_deref(),
                 )
-                .filter(|_| !crate::git::push_resources::daemon_publication())
+                .filter(|_| !destination_managed)
                 {
                     eprintln!(
                         "🛡️ {} push failure shielded by forge incident ({}) — no stuck-budget burn",
                         ctx.repo.display(),
                         hosts.join(", ")
                     );
-                    crate::daemon::record_push_transient_outage(ctx.repo, &msg);
+                    crate::daemon::record_push_transient_outage(ctx.repo, failed_tip.as_deref(), &msg);
                     return Ok(PushReport::AllPaused);
                 }
                 if let Some(detail) = hook_detail.as_deref() {
@@ -6631,11 +6646,11 @@ async fn handle_ahead_push(ctx: &mut SyncContext<'_>, svc: &GitService) -> Resul
                 // it is safe on the failure path too. The per-repo cooldown
                 // inside the helper still bounds it.
                 refresh_stale_upstream_ref(ctx.repo).await;
-                if crate::git::push_resources::daemon_publication() {
-                    crate::daemon::record_destination_push_failure(ctx.repo, &msg);
+                if destination_managed {
+                    crate::daemon::record_destination_push_failure(ctx.repo, failed_tip.as_deref(), &msg);
                     return Ok(PushReport::AllPaused);
                 }
-                crate::daemon::record_push_failure(ctx.repo, &msg);
+                crate::daemon::record_push_failure(ctx.repo, failed_tip.as_deref(), &msg);
                 notify_webhook_persistent_push_failure(ctx.policy, ctx.repo, &names, &cause);
                 // CHANGED 2026-07-21 (v0.112.31, audit H3/F1.3):
                 // propagate the failure so the caller returns
@@ -6786,7 +6801,7 @@ mod tests {
         let repo = tmp.path().join("converged-repo");
 
         // A recorded failure: the state this fix has to clear.
-        crate::daemon::record_push_failure(&repo, "transient network hiccup");
+        crate::daemon::record_push_failure(&repo, None, "transient network hiccup");
         let observed = crate::daemon::push_history::load(&repo)
             .expect("a failed push must leave an observation");
         assert!(
@@ -6829,7 +6844,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("stuck-repo");
 
-        crate::daemon::record_push_failure(&repo, "still broken");
+        crate::daemon::record_push_failure(&repo, None, "still broken");
         assert!(
             crate::daemon::get_stuck_push_info(&repo).is_some(),
             "precondition: the repo is in the stuck ledger"
