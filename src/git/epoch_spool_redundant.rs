@@ -291,6 +291,60 @@ struct TreeEntry {
 struct Removal {
     objects: usize,
     reference: String,
+    rescued_opaque: Option<PathBuf>,
+}
+
+/// Preserve opaque producer diagnostics before aggressive redundant cleanup.
+/// The retained Git pack/index still has to pass the normal published-object
+/// and per-entry tree proof; this record only covers endpoint bytes that the
+/// strict parser cannot classify as object names. A bounded copy makes the
+/// aggressive mode recoverable without turning it into age-only deletion.
+fn rescue_opaque_producer_files(
+    gitdir: &Path,
+    spool: &Path,
+    files: &[PathBuf],
+) -> Result<Option<PathBuf>> {
+    if files.is_empty() {
+        return Ok(None);
+    }
+    const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    let rescue_root = gitdir.join("dracon-rescue").join("opaque-redundant");
+    fs::create_dir_all(&rescue_root)?;
+    let temp = tempfile::Builder::new()
+        .prefix("record-")
+        .tempdir_in(&rescue_root)?;
+    let mut manifest = Vec::new();
+    for (index, source) in files.iter().enumerate() {
+        let metadata = fs::symlink_metadata(source)?;
+        ensure!(metadata.is_file(), "opaque producer endpoint is not a regular file");
+        ensure!(metadata.len() <= MAX_FILE_BYTES, "opaque producer endpoint exceeds rescue budget");
+        let bytes = fs::read(source)?;
+        let mut digest = Sha256::new();
+        digest.update(&bytes);
+        let target = temp.path().join(format!("payload-{index:04}"));
+        fs::write(&target, &bytes)?;
+        File::open(&target)?.sync_all()?;
+        manifest.push(serde_json::json!({
+            "source_name": source.file_name().map(|name| name.as_encoded_bytes().to_vec()),
+            "bytes": bytes.len(),
+            "sha256": format!("{:x}", digest.finalize()),
+            "target": target.file_name().and_then(|name| name.to_str()),
+        }));
+    }
+    let record = temp.path().join("manifest.json");
+    fs::write(
+        &record,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "kind": "opaque-producer-endpoints",
+            "source_spool": spool.as_os_str().as_encoded_bytes(),
+            "files": manifest,
+        }))?,
+    )?;
+    File::open(&record)?.sync_all()?;
+    let path = temp.keep()?;
+    File::open(&rescue_root)?.sync_all()?;
+    Ok(Some(path))
 }
 
 /// Read-only Git plumbing with a controlled environment.
@@ -732,7 +786,13 @@ fn known_payload_free(name: &str, spool: &Path) -> bool {
 /// unpublished bytes of its own. A file that holds anything else (a blob's
 /// content, a diagnostic, a partial write, a path) is unknown payload and
 /// preserves the whole spool.
-fn only_known_files(spool: &Path, published: &Published, width: usize) -> Result<()> {
+fn only_known_files(
+    spool: &Path,
+    published: &Published,
+    width: usize,
+    aggressive: bool,
+) -> Result<Vec<PathBuf>> {
+    let mut opaque = Vec::new();
     for entry in fs::read_dir(spool)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -751,25 +811,41 @@ fn only_known_files(spool: &Path, published: &Published, width: usize) -> Result
             continue;
         }
         if name.starts_with("producer-io-") {
-            let names = producer_names(&entry.path(), width)
-                .context("producer endpoint holds payload that is not a name")?;
             let stems = retained_pack_stems(spool)?;
-            for producer_name in &names {
-                if published.reachable.contains(producer_name.as_str()) {
-                    continue;
-                }
-                if !stems.contains(producer_name.as_str()) {
+            match producer_names(&entry.path(), width) {
+                Ok(names) => {
+                    let known = names.iter().all(|producer_name| {
+                        published.reachable.contains(producer_name.as_str())
+                            || stems.contains(producer_name.as_str())
+                    });
+                    if known {
+                        continue;
+                    }
+                    if aggressive {
+                        opaque.push(entry.path());
+                        continue;
+                    }
                     return Err(NotYetPublished(
                         "producer endpoint names neither a published object nor this spool's own retained pack",
                     )
                     .into());
                 }
+                Err(error) if aggressive => {
+                    // Opaque endpoint bytes are rescued after the complete
+                    // Git-object/index proof succeeds. Strict mode retains the
+                    // old fail-closed behavior.
+                    let _ = error;
+                    opaque.push(entry.path());
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error.context("producer endpoint holds payload that is not a name"));
+                }
             }
-            continue;
         }
         anyhow::bail!("spool holds unknown non-empty payload; spool preserved");
     }
-    Ok(())
+    Ok(opaque)
 }
 
 /// The retained pack stems this spool owns.
