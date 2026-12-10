@@ -89,14 +89,6 @@ pub(crate) async fn reap_abandoned_spools(
 /// spool is removed only when its content is provably redundant, so the
 /// qualified reclaim transaction's recovery closure is neither needed nor
 /// bypassed.
-pub(crate) async fn reap_redundant_spools(
-    repo: &Path,
-    max_age_secs: u64,
-    op_timeout_secs: u64,
-) -> usize {
-    redundant::reap(repo, max_age_secs, op_timeout_secs).await
-}
-
 pub(crate) async fn reap_redundant_spools_with_mode(
     repo: &Path,
     max_age_secs: u64,

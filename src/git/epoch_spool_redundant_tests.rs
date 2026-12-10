@@ -168,7 +168,7 @@ fn backdate(spool: &Path) {
 }
 
 async fn reap(repo: &Path) -> usize {
-    crate::git::reap_redundant_spools(repo, 1, 30).await
+    crate::git::reap_redundant_spools_with_mode(repo, 1, 30, false).await
 }
 
 async fn reap_aggressive(repo: &Path) -> usize {

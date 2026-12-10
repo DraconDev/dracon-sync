@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > is the canonical record.
 
 ## [Unreleased]
+
+### Fixed
+
+- Added opt-in recovery-backed aggressive redundant-spool cleanup. When all retained Git objects and index entries are proven published, opaque producer endpoint bytes are rescued and checksummed before removal; unique, unpublished, live, and non-producer unknown payload remains protected.
+
 ## [0.114.3] - 2026-12-10
 
 ### Fixed

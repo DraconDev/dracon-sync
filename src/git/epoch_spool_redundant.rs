@@ -1421,10 +1421,6 @@ async fn remove_if_redundant(
 ///
 /// The route is additive: it never calls the qualified reclaim transaction and
 /// never widens age-only deletion authority. Age only schedules the scan.
-pub(super) async fn reap(repo: &Path, max_age_secs: u64, op_timeout_secs: u64) -> usize {
-    reap_with_mode(repo, max_age_secs, op_timeout_secs, false).await
-}
-
 pub(super) async fn reap_with_mode(
     repo: &Path,
     max_age_secs: u64,
@@ -1450,10 +1446,6 @@ pub(super) async fn reap_with_mode(
 /// identity is bound to device+inode. Read-only apart from the same transient
 /// flock on the existing owner file that a real pass takes. It bypasses the
 /// cooldown and records no refusal memo.
-pub(super) async fn preview(repo: &Path, max_age_secs: u64, op_timeout_secs: u64) -> usize {
-    preview_with_mode(repo, max_age_secs, op_timeout_secs, false).await
-}
-
 pub(super) async fn preview_with_mode(
     repo: &Path,
     max_age_secs: u64,
