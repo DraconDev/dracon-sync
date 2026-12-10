@@ -175,6 +175,10 @@ async fn reap_aggressive(repo: &Path) -> usize {
     crate::git::reap_redundant_spools_with_mode(repo, 1, 30, true).await
 }
 
+async fn preview(repo: &Path, max_age_secs: u64, timeout_secs: u64) -> usize {
+    crate::git::preview_redundant_spools_with_mode(repo, max_age_secs, timeout_secs, false).await
+}
+
 #[tokio::test]
 async fn redundant_spool_is_removed() {
     let f = fixture("redundant");
