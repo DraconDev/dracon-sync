@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > is the canonical record.
 
 ## [Unreleased]
+
+### Fixed
+
+- Health now reports publication convergence separately from spool/storage pressure, so a storage backlog does not masquerade as a stuck publication outage.
+
 ## [0.114.4] - 2026-12-10
 
 ### Fixed
