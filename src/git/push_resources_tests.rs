@@ -87,13 +87,17 @@ async fn local_refresh_is_bounded_and_leaves_publication_yielded() {
     with_local_work(local.clone(), permit, async {
         push_phase(async {
             assert_eq!(local.available_permits(), 1);
-            local_phase(async {
+            local_phase(|| false, async {
                 assert_eq!(local.available_permits(), 0);
-                local_phase(async {
-                    assert_eq!(local.available_permits(), 0);
-                    Ok(())
-                })
-                .await
+                assert_eq!(
+                    local_phase(|| false, async {
+                        assert_eq!(local.available_permits(), 0);
+                        Ok(())
+                    })
+                    .await?,
+                    Some(())
+                );
+                Ok(())
             })
             .await?;
             assert_eq!(
@@ -130,7 +134,7 @@ async fn cancelled_local_refresh_drops_work_before_releasing_its_capacity() {
             let observed = Arc::new(AtomicBool::new(false));
             let semaphore = local.clone();
             let dropped_while_admitted = observed.clone();
-            let mut first = Box::pin(local_phase(async move {
+            let mut first = Box::pin(local_phase(|| false, async move {
                 let _guard = ObserveDrop {
                     semaphore,
                     dropped_while_admitted,
@@ -140,7 +144,7 @@ async fn cancelled_local_refresh_drops_work_before_releasing_its_capacity() {
             }));
             assert!(matches!(futures::poll!(first.as_mut()), Poll::Pending));
             assert_eq!(local.available_permits(), 0);
-            let mut second = Box::pin(local_phase(async { Ok(()) }));
+            let mut second = Box::pin(local_phase(|| false, async { Ok(()) }));
             assert!(matches!(futures::poll!(second.as_mut()), Poll::Pending));
             drop(first);
             assert!(observed.load(Ordering::SeqCst));
@@ -153,6 +157,51 @@ async fn cancelled_local_refresh_drops_work_before_releasing_its_capacity() {
     })
     .await;
     assert_eq!(local.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn new_refreshes_defer_under_pressure_without_cancelling_admitted_work() {
+    let local = Arc::new(Semaphore::new(1));
+    let outer = local.clone().acquire_owned().await.unwrap();
+    with_local_work(
+        local.clone(),
+        outer,
+        push_phase(async {
+            let held = std::cell::Cell::new(false);
+            let blocked = || held.get();
+            let (finish, started) = tokio::sync::oneshot::channel();
+            let mut admitted = Box::pin(local_phase(blocked, async {
+                started.await?;
+                Ok("finished")
+            }));
+            assert!(futures::poll!(&mut admitted).is_pending());
+            assert_eq!(local.available_permits(), 0);
+
+            let must_not_run =
+                || local_phase(blocked, async { anyhow::bail!("started under hold") });
+            let mut waiting = Box::pin(must_not_run());
+            assert!(futures::poll!(&mut waiting).is_pending());
+            held.set(true);
+            // A new refresh must defer even when there is no available local permit.
+            assert!(matches!(
+                futures::poll!(Box::pin(must_not_run()).as_mut()),
+                Poll::Ready(Ok(None::<()>))
+            ));
+            finish.send(()).unwrap();
+            assert_eq!(admitted.await?, Some("finished"));
+            // A waiter woken after the hold must leave the permit untouched.
+            assert_eq!(waiting.await?, None::<()>);
+            assert_eq!(local.available_permits(), 1);
+            held.set(false);
+            assert_eq!(
+                local_phase(blocked, async { Ok("resumed") }).await?,
+                Some("resumed")
+            );
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -231,8 +280,14 @@ async fn waiting_heavy_publishers_cannot_block_the_short_lane() {
             ));
             assert!(futures::poll!(&mut short).is_pending());
             assert_eq!(publication_admission().available_permits(), 0);
-            let mut extra = Box::pin(sized_publication(true, command(&d, &["push"], async { Ok(()) })));
-            assert!(futures::poll!(&mut extra).is_pending(), "never overbook the fleet");
+            let mut extra = Box::pin(sized_publication(
+                true,
+                command(&d, &["push"], async { Ok(()) }),
+            ));
+            assert!(
+                futures::poll!(&mut extra).is_pending(),
+                "never overbook the fleet"
+            );
             drop(short);
             assert!(futures::poll!(&mut extra).is_ready());
             assert!(futures::poll!(&mut second).is_pending());

@@ -35,7 +35,7 @@ async fn completion_race(failed: bool) {
             || {
                 let marker = refresh_marker.clone();
                 async move {
-                    local_phase(async move {
+                    local_phase(|| false, async move {
                         marker.store(true, Ordering::SeqCst);
                         Ok(())
                     })
@@ -101,7 +101,7 @@ async fn started_refresh_finishes_before_outer_capacity_is_restored() {
                 let finished = finished.clone();
                 let release = release.clone();
                 async move {
-                    local_phase(async move {
+                    local_phase(|| false, async move {
                         started.store(true, Ordering::SeqCst);
                         release.notified().await;
                         finished.store(true, Ordering::SeqCst);

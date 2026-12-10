@@ -2330,10 +2330,11 @@ fn refresh_round<'a>(
         // local_phase re-admits bounded local work while the enclosing upload
         // has yielded its permit. The commit pass acquires its OWN operation
         // lease, so it cannot race the publication owner's post-round work.
-        crate::git::push_resources::local_phase(async {
-            if policy_path.is_some_and(|path| crate::policy::freeze_reason(path).is_some()) {
-                return Ok(SyncOutcome::OperationDeferred);
-            }
+        let held = || {
+            policy_path.is_some_and(|path| crate::policy::freeze_reason(path).is_some())
+                || crate::git::push_resources::daemon_work_held()
+        };
+        crate::git::push_resources::local_phase(held, async {
             crate::daemon::scheduler_evidence::local_commit_phase(
                 repo,
                 sync_repo_local_with_ownership(
@@ -2353,6 +2354,7 @@ fn refresh_round<'a>(
             .await
         })
         .await
+        .map(|outcome| outcome.unwrap_or(SyncOutcome::OperationDeferred))
     })
 }
 
@@ -5367,8 +5369,41 @@ pub(crate) async fn sync_repo_with_ahead_since(
     result
 }
 
+// Publication can call back into the local sync pipeline while its outer
+// sync pass is still on the poll stack. Keep this large state machine out of
+// parent futures (including the local permit wrapper) so that path fits on
+// the ordinary runtime stack without changing ownership or cancellation.
 #[allow(clippy::too_many_arguments)]
-async fn sync_repo_local_with_ownership(
+fn sync_repo_local_with_ownership<'a>(
+    repo: &'a Path,
+    policy: &'a SyncPolicy,
+    excluded_dir_names: &'a BTreeSet<String>,
+    idle_seconds: u64,
+    remote_failures: Option<&'a mut HashMap<String, crate::daemon::RemoteFailInfo>>,
+    dry_run: bool,
+    policy_path: Option<&'a Path>,
+    ahead_since: Option<std::time::Instant>,
+    commit_only: bool,
+    publication_owned_elsewhere: bool,
+    publication_lease: Option<std::fs::File>,
+) -> futures::future::BoxFuture<'a, Result<SyncOutcome>> {
+    Box::pin(sync_repo_local(
+        repo,
+        policy,
+        excluded_dir_names,
+        idle_seconds,
+        remote_failures,
+        dry_run,
+        policy_path,
+        ahead_since,
+        commit_only,
+        publication_owned_elsewhere,
+        publication_lease,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_repo_local(
     repo: &Path,
     policy: &SyncPolicy,
     excluded_dir_names: &BTreeSet<String>,

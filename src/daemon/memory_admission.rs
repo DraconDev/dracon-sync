@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 const CALM_INTERVAL: Duration = Duration::from_secs(30);
+const CALM_PSI: f64 = 5.0;
+const EARLY_BRAKE_PERCENT: u64 = 80;
 
 #[derive(Default)]
 struct Admission {
@@ -29,7 +31,7 @@ impl Admission {
             self.held = true;
             self.calm_since = None;
         } else if self.held {
-            if available.is_none_or(|pct| pct >= 10.0) && stall.is_none_or(|pct| pct < 5.0) {
+            if available.is_none_or(|pct| pct >= 10.0) && stall.is_none_or(|pct| pct < CALM_PSI) {
                 let calm_since = self.calm_since.get_or_insert(now);
                 if now.duration_since(*calm_since) >= CALM_INTERVAL {
                     self.held = false;
@@ -57,12 +59,21 @@ fn headroom_pct(meminfo: &str) -> Option<f64> {
     (total > 0.0).then_some(100.0 * headroom / total)
 }
 
-fn full_stall(pressure: &str) -> Option<f64> {
+fn stall_avg10(pressure: &str, kind: &str) -> Option<f64> {
     pressure.lines().find_map(|line| {
-        line.strip_prefix("full ")?
-            .split_whitespace()
-            .find_map(|field| field.strip_prefix("avg10=")?.parse().ok())
+        let mut fields = line.split_whitespace();
+        if fields.next()? != kind {
+            return None;
+        }
+        fields.find_map(|field| {
+            let pct: f64 = field.strip_prefix("avg10=")?.parse().ok()?;
+            (0.0..=100.0).contains(&pct).then_some(pct)
+        })
     })
+}
+
+fn full_stall(pressure: &str) -> Option<f64> {
+    stall_avg10(pressure, "full")
 }
 
 fn local_pressure_path() -> Option<&'static Path> {
@@ -83,26 +94,76 @@ fn read_full_stall(path: &Path) -> Option<f64> {
     full_stall(&std::fs::read_to_string(path).ok()?)
 }
 
-/// Keep new expensive work out of the daemon cgroup before systemd reaches
-/// `MemoryHigh`. The external memory guard is the last-resort circuit breaker;
-/// this earlier brake lets existing Git work drain instead of freezing the
-/// whole daemon after the limit has already been crossed.
-fn memory_near_high(path: Option<&Path>) -> bool {
-    let Some(dir) = path.and_then(Path::parent) else {
-        return false;
+#[derive(Debug)]
+struct CgroupCharge {
+    current: u64,
+    high: u64,
+    cache_credit: u64,
+}
+
+impl CgroupCharge {
+    /// A cold file cache can keep the raw charge high long after work drains.
+    /// Credit only a lower bound on clean, unmapped inactive file pages, and
+    /// only with calm PSI from this cgroup. Keep anonymous memory, tmpfs and
+    /// kernel allocations charged. Missing or inconsistent counters buy no
+    /// credit. The cap ensures raw charge at MemoryHigh always holds work.
+    fn from_sample(current: u64, high: u64, stat: &str, pressure: &str) -> Self {
+        let calm = ["some", "full"]
+            .iter()
+            .all(|kind| stall_avg10(pressure, kind).is_some_and(|pct| pct < CALM_PSI));
+        let cache_credit = if calm {
+            clean_inactive_file(stat, current)
+                .unwrap_or_default()
+                .min(high / 100 * (100 - EARLY_BRAKE_PERCENT))
+        } else {
+            0
+        };
+        Self {
+            current,
+            high,
+            cache_credit,
+        }
+    }
+
+    fn near_high(&self) -> bool {
+        let effective = self.current.saturating_sub(self.cache_credit);
+        u128::from(effective) * 100 >= u128::from(self.high) * u128::from(EARLY_BRAKE_PERCENT)
+    }
+}
+
+fn clean_inactive_file(stat: &str, current: u64) -> Option<u64> {
+    let read = |key: &str| -> Option<u64> {
+        stat.lines().find_map(|line| {
+            let (name, value) = line.split_once(' ')?;
+            (name == key).then(|| value.trim().parse().ok()).flatten()
+        })
     };
-    let parse = |name: &str| {
-        std::fs::read_to_string(dir.join(name))
-            .ok()?
-            .trim()
-            .parse::<u64>()
-            .ok()
-    };
-    let (current, high) = match (parse("memory.current"), parse("memory.high")) {
-        (Some(current), Some(high)) if high > 0 => (current, high),
-        _ => return false,
-    };
-    current.saturating_mul(100) >= high.saturating_mul(80)
+    let file = read("file")?;
+    let inactive = read("inactive_file")?;
+    if file > current || inactive > file {
+        return None;
+    }
+    // Subtract disqualifying pages from the inactive total even if the
+    // kernel reported them on the active list (the counters are totals).
+    ["shmem", "file_mapped", "file_dirty", "file_writeback"]
+        .into_iter()
+        .try_fold(inactive, |left, field| {
+            Some(left.saturating_sub(read(field)?))
+        })
+}
+
+fn cgroup_charge(dir: &Path, pressure: &str) -> Option<CgroupCharge> {
+    let read = |name| std::fs::read_to_string(dir.join(name)).ok();
+    let current = read("memory.current")?.trim().parse::<u64>().ok()?;
+    let high = read("memory.high")?.trim().parse::<u64>().ok()?;
+    (high > 0).then(|| {
+        CgroupCharge::from_sample(
+            current,
+            high,
+            &read("memory.stat").unwrap_or_default(),
+            pressure,
+        )
+    })
 }
 
 static ADMISSION: Mutex<Admission> = Mutex::new(Admission {
@@ -115,7 +176,9 @@ pub(crate) fn resource_kill() {
     let mut admission = ADMISSION.lock().expect("memory admission poisoned");
     admission.held = true;
     admission.calm_since = None;
-    eprintln!("scheduler: isolated push was OOM-killed; waiting for sustained calm before admitting uploads and inspections");
+    eprintln!(
+        "scheduler: isolated push was OOM-killed; waiting for sustained calm before admitting uploads and inspections"
+    );
 }
 
 pub(crate) fn held() -> bool {
@@ -126,36 +189,35 @@ pub(crate) fn held() -> bool {
         .is_none_or(|at| now.duration_since(at) >= SAMPLE_INTERVAL)
     {
         admission.last_sample = Some(now);
-        let host_available = std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .as_deref()
-            .and_then(headroom_pct);
-        // Host PSI includes unrelated tenants such as browser and Vite jobs.
-        // The memory guard attributes pressure to this cgroup before braking
-        // the daemon. Follow the same rule here. Host PSI is only a fallback
-        // when cgroup-local pressure is unavailable.
-        let local_pressure = local_pressure_path();
-        let near_memory_high = memory_near_high(local_pressure);
-        let stall = local_pressure
-            .and_then(read_full_stall)
-            .or_else(|| read_full_stall(Path::new("/proc/pressure/memory")));
-        // A readable daemon-cgroup PSI sample attributes pressure locally.
-        // Host headroom belongs only to the fallback path. Applying both
-        // signals together reintroduced the fleet-wide freeze whenever an
-        // unrelated tenant exhausted reclaimable memory.
-        let available = if local_pressure_path().and_then(read_full_stall).is_some() {
-            None
-        } else {
-            host_available
+        // Use one local PSI reading for both cache credit and hysteresis.
+        // Host PSI/headroom include unrelated tenants, so use those signals
+        // only when the daemon cgroup cannot report its own pressure.
+        let local_path = local_pressure_path();
+        let pressure = local_path.and_then(|path| std::fs::read_to_string(path).ok());
+        let charge = local_path
+            .and_then(Path::parent)
+            .and_then(|dir| cgroup_charge(dir, pressure.as_deref().unwrap_or_default()));
+        let near_memory_high = charge.as_ref().is_some_and(CgroupCharge::near_high);
+        let (available, stall) = match pressure.as_deref().and_then(full_stall) {
+            Some(stall) => (None, Some(stall)),
+            None => (
+                std::fs::read_to_string("/proc/meminfo")
+                    .ok()
+                    .as_deref()
+                    .and_then(headroom_pct),
+                read_full_stall(Path::new("/proc/pressure/memory")),
+            ),
         };
         let was_held = admission.held;
         admission.observe(now, available, stall, near_memory_high);
         if was_held != admission.held {
             if admission.held {
-                eprintln!("scheduler: memory pressure holding new uploads and inspections (available={available:?}%, full stall={stall:?}%, near_memory_high={near_memory_high})");
+                eprintln!(
+                    "scheduler: memory pressure holding new uploads and inspections (available={available:?}%, full stall={stall:?}%, near_memory_high={near_memory_high}, charge={charge:?})"
+                );
             } else {
                 eprintln!(
-                    "scheduler: memory pressure cleared; resuming upload and inspection admission"
+                    "scheduler: memory pressure cleared; resuming upload and inspection admission (charge={charge:?})"
                 );
             }
         }
@@ -248,6 +310,68 @@ mod tests {
         admission.observe(now + Duration::from_secs(60), Some(50.0), Some(0.0), false);
         admission.observe(now + Duration::from_secs(90), Some(50.0), Some(0.0), false);
         assert!(!admission.held);
+    }
+
+    const CALM_LOCAL: &str = "some avg10=0.10\nfull avg10=0.00";
+    const LIVE_CACHE_STAT: &str = "file 442978304\ninactive_file 204566528\nshmem 0\nfile_mapped 40960\nfile_dirty 233472\nfile_writeback 0";
+
+    #[test]
+    fn cold_cache_does_not_perpetuate_a_hold_once_work_drains() {
+        let now = Instant::now();
+        let mut admission = Admission::default();
+        let high = 2_147_483_648;
+        let current = 1_729_077_248;
+        // Reproduce the live sample above the original raw 80% threshold.
+        let raw = CgroupCharge::from_sample(current, high, "", CALM_LOCAL);
+        admission.observe(now, None, Some(0.0), raw.near_high());
+        assert!(admission.held);
+        let drained = CgroupCharge::from_sample(current, high, LIVE_CACHE_STAT, CALM_LOCAL);
+        assert!(!drained.near_high());
+        let calm = now + SAMPLE_INTERVAL;
+        admission.observe(calm, None, Some(0.0), drained.near_high());
+        admission.observe(
+            calm + Duration::from_secs(29),
+            None,
+            Some(0.0),
+            drained.near_high(),
+        );
+        assert!(admission.held);
+        admission.observe(calm + CALM_INTERVAL, None, Some(0.0), drained.near_high());
+        assert!(!admission.held);
+    }
+
+    #[test]
+    fn credit_never_obscures_pressure_or_unreclaimable_charges() {
+        let high = 2_147_483_648;
+        assert!(CgroupCharge::from_sample(high, high, LIVE_CACHE_STAT, CALM_LOCAL).near_high());
+        let current = 1_729_077_248;
+        for (stat, pressure) in [
+            (LIVE_CACHE_STAT.into(), "some avg10=7.00\nfull avg10=0.00"),
+            (LIVE_CACHE_STAT.into(), "full avg10=0.00"),
+            (
+                LIVE_CACHE_STAT.replace("file_dirty 233472", "file_dirty 204566528"),
+                CALM_LOCAL,
+            ),
+            (
+                LIVE_CACHE_STAT.replace("shmem 0", "shmem 204566528"),
+                CALM_LOCAL,
+            ),
+            (
+                LIVE_CACHE_STAT.replace("file_writeback 0", "file_writeback 204566528"),
+                CALM_LOCAL,
+            ),
+            (
+                LIVE_CACHE_STAT.replace("file_mapped 40960", "file_mapped 204566528"),
+                CALM_LOCAL,
+            ),
+            (
+                LIVE_CACHE_STAT.replace("inactive_file 204566528", "inactive_file 900000000"),
+                CALM_LOCAL,
+            ),
+            (LIVE_CACHE_STAT.replace("file_writeback 0", ""), CALM_LOCAL),
+        ] {
+            assert!(CgroupCharge::from_sample(current, high, &stat, pressure).near_high());
+        }
     }
 
     #[test]

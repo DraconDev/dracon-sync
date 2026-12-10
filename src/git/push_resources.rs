@@ -76,6 +76,16 @@ pub(crate) async fn daemon_scope<T>(
     POLICY_PATH.scope(policy_path, work).await
 }
 
+/// The same brake covers new local refreshes and destination admissions.
+/// One-shot callers without daemon admission keep their existing behavior.
+pub(crate) fn daemon_work_held() -> bool {
+    POLICY_PATH
+        .try_with(|path| {
+            crate::policy::freeze_reason(path).is_some() || crate::daemon::memory_admission::held()
+        })
+        .unwrap_or(false)
+}
+
 pub(crate) fn daemon_maintenance_held() -> bool {
     POLICY_PATH
         .try_with(|_| crate::daemon::memory_admission::maintenance_held())
@@ -287,24 +297,34 @@ where
 /// permit for publication. The nested scope owns only this pass's permit;
 /// finishing it must leave the enclosing publication scope yielded. Nested
 /// local helpers reuse admission rather than deadlocking a one-permit budget.
-/// This is capacity ownership only: the pass must also acquire its repository
-/// mutation lease before touching local state.
-pub(crate) async fn local_phase<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+/// A hold defers new work, including a queued pass woken after pressure rose;
+/// a pass that already started drains with its own capacity and deadlines.
+/// The pass must also acquire its repository mutation lease before writing.
+pub(crate) async fn local_phase<T>(
+    held: impl Fn() -> bool,
+    work: impl Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    if held() {
+        return Ok(None);
+    }
     let admission =
         LOCAL_WORK.try_with(|local| (local.semaphore.clone(), local.permit.borrow().is_some()));
     let Ok((semaphore, admitted)) = admission else {
-        // Interactive/one-shot work is not enrolled in daemon admission.
-        return work.await;
+        // Interactive/one-shot work is not enrolled in daemon capacity.
+        return work.await.map(Some);
     };
     if admitted {
-        return work.await;
+        return work.await.map(Some);
     }
     let permit = semaphore
         .clone()
         .acquire_owned()
         .await
         .context("local-work semaphore closed")?;
-    with_local_work(semaphore, permit, work).await
+    if held() {
+        return Ok(None);
+    }
+    with_local_work(semaphore, permit, work).await.map(Some)
 }
 
 /// Per-repository coordinator maintenance has no local-work permit to release,
@@ -360,16 +380,8 @@ pub(super) async fn command<T>(
 
     let queued = crate::daemon::scheduler_evidence::publication_queued(repo);
     let small = SMALL_PUBLICATION.try_with(|small| *small).unwrap_or(false);
-    let held = || {
-        POLICY_PATH
-            .try_with(|path| {
-                crate::policy::freeze_reason(path).is_some()
-                    || crate::daemon::memory_admission::held()
-            })
-            .unwrap_or(false)
-    };
     let running = loop {
-        while held() {
+        while daemon_work_held() {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         // Wait for pending repack before taking any fleet capacity.
@@ -394,7 +406,7 @@ pub(super) async fn command<T>(
         // No lane may admit work during a maintenance freeze or memory hold.
         let heavy_overlap = fleet.available_permits() == 0
             && (heavy.is_some() || heavy_admission().available_permits() == 0);
-        let allowed = !held()
+        let allowed = !daemon_work_held()
             && (!daemon_publication()
                 || !heavy_overlap
                 || crate::daemon::memory_admission::short_push_headroom());

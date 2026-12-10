@@ -1940,6 +1940,12 @@ pub(crate) fn stuck_ahead_covered_by_pause(consecutive_failures: u32, max_retrie
     push_failure_is_persistent(consecutive_failures, max_retries)
 }
 
+/// A failed attempt on a different (or unverified) revision is history,
+/// not evidence that the current ahead tip has failed to publish.
+fn current_publication_failure(info: &StuckRepoEntry, tip: Option<&str>) -> bool {
+    info.last_error_at > 0 && tip.is_some() && info.failed_tip.as_deref() == tip
+}
+
 /// ADDED 2026-09-20 (v0.113.83): resolve a `repair stuck-unstuck`
 /// argument that may be a bare repo name (what the daemon's own 🛑
 /// message suggests) instead of the full path the ledger is keyed by.
@@ -6379,6 +6385,25 @@ fn test_stuck_ahead_covered_by_pause_matrix() {
 }
 
 #[test]
+fn stuck_ahead_requires_a_failure_on_the_current_verified_tip() {
+    let mut info = StuckRepoEntry {
+        path: PathBuf::from("repo"),
+        stuck_since: 10,
+        consecutive_failures: 1,
+        last_error: "local hook rejected the old snapshot".into(),
+        last_error_at: 10,
+        last_retry_at: 0,
+        failed_tip: Some("old".into()),
+        destination_managed: true,
+    };
+    assert!(!current_publication_failure(&info, Some("new")));
+    assert!(!current_publication_failure(&info, None));
+    assert!(current_publication_failure(&info, Some("old")));
+    info.last_error_at = 0;
+    assert!(!current_publication_failure(&info, Some("old")));
+}
+
+#[test]
 fn test_resolve_stuck_repo_arg_matrix() {
     // v0.113.83: bare names (what the 🛑 message suggests) resolve
     // against ledger keys by file_name.
@@ -8142,6 +8167,9 @@ pub(crate) async fn run_daemon(
     // `prune_repo_liveness`).
     let mut dispatch_holds: HashMap<PathBuf, (String, Instant)> = HashMap::new();
     let mut last_dispatch: HashMap<PathBuf, Instant> = HashMap::new();
+    // Dirty age still belongs to the worktree. Only the alert's undispatched
+    // clock ignores the time when the memory brake denied new work.
+    let mut last_memory_hold = None;
     let mut classification_failures: HashMap<PathBuf, usize> = HashMap::new();
     let mut classification_cooldowns: HashMap<PathBuf, Instant> = HashMap::new();
     // ADDED 2026-09-18 (v0.113.74, firehose fairness): pipelined
@@ -11021,6 +11049,7 @@ pub(crate) async fn run_daemon(
         let memory_held = memory_admission::held();
         evidence.memory_admission_held = Some(memory_held);
         if memory_held {
+            last_memory_hold = Some(persist_now);
             for (repo, (reason, started)) in &dispatch_holds {
                 if reason == PRESSURE_PROBE_HOLD {
                     let row = evidence.repos.entry(repo.clone()).or_default();
@@ -11082,6 +11111,7 @@ pub(crate) async fn run_daemon(
             let ahead_threshold =
                 stuck_ahead_threshold(policy.push_op_timeout_secs, verified_ahead);
             if verified_ahead > 0
+                && !memory_held
                 && !scheduler_evidence::publication_admitted_or_waiting(repo)
                 && sustained_threshold_met(entry.ahead_since, notification_now, ahead_threshold)
             {
@@ -11090,15 +11120,17 @@ pub(crate) async fn run_daemon(
                 // command) is already in the tray — skip the duplicate.
                 // The throttle slot is NOT burned, so unpausing pages
                 // promptly. Under-budget retries keep the early warning.
-                let failure = get_stuck_push_info(repo);
+                let failure = get_stuck_push_info(repo).filter(|info| {
+                    current_publication_failure(info, crate::git::head_tip(repo).as_deref())
+                });
                 let paused = failure.as_ref().is_some_and(|info| {
                     stuck_ahead_covered_by_pause(info.consecutive_failures, policy.push_max_retries)
                 });
-                if !failure.as_ref().is_some_and(|info| info.last_error_at > 0) {
+                if failure.is_none() {
                     // Age without a failed attempt is scheduler delay, not an
                     // inferred push error. Keep it visible in `repos`, with
                     // the fleet memory hold exposed separately in `health`.
-                    if !memory_held && notify_throttled_escalating(
+                    if notify_throttled_escalating(
                         &mut remote_notify_cooldowns,
                         &mut remote_notify_streaks,
                         &format!("publication-delayed-{}", repo.display()),
@@ -11193,7 +11225,9 @@ pub(crate) async fn run_daemon(
                 let dirty_age = notification_now.saturating_duration_since(dirty_at);
                 let dispatch_age = last_dispatch
                     .get(repo)
-                    .map(|t| notification_now.saturating_duration_since(*t));
+                    .copied()
+                    .max(last_memory_hold)
+                    .map(|t| notification_now.saturating_duration_since(t));
                 if memory_held
                     || dispatch_holds
                         .get(repo)

@@ -192,7 +192,14 @@ async fn stopped(pid: u32) {
                         return;
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                // Linux may return ESRCH if the task is reaped after we
+                // open its proc entry but before the kernel supplies stat.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        || e.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    return;
+                }
                 Err(e) => panic!("cannot establish fixture process {pid} state: {e}"),
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
