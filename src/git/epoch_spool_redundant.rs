@@ -199,9 +199,9 @@ pub(crate) fn refusal_summary(reasons: &std::collections::BTreeMap<String, usize
     format!("; preserved: {}", parts.join("; "))
 }
 
-fn remember_refusal(spool: &Path, error: &anyhow::Error, fingerprint: &str) {
+fn remember_refusal(spool: &Path, error: &anyhow::Error, fingerprint: &str) -> bool {
     let Some(modified) = spool_modified(spool) else {
-        return;
+        return false;
     };
     let refusal = if error.downcast_ref::<NotYetPublished>().is_some() {
         Refusal::Published {
@@ -213,6 +213,7 @@ fn remember_refusal(spool: &Path, error: &anyhow::Error, fingerprint: &str) {
         }
     };
     refusals().insert(spool.to_path_buf(), Memo { modified, refusal });
+    true
 }
 
 /// Drop memo entries for spools of this git dir that no longer exist, so the
@@ -1437,6 +1438,7 @@ pub(super) async fn reap_with_mode(
         true,
     )
     .await
+    .removed
 }
 
 pub(super) async fn reap_for_operator(
@@ -1445,16 +1447,24 @@ pub(super) async fn reap_for_operator(
     op_timeout_secs: u64,
     aggressive: bool,
 ) -> usize {
-    reap_limited(
-        repo,
-        max_age_secs,
-        op_timeout_secs,
-        MAX_REDUNDANT_SPOOLS_PER_PASS,
-        true,
-        aggressive,
-        false,
-    )
-    .await
+    let mut removed = 0;
+    for _ in 0..8 {
+        let pass = reap_limited(
+            repo,
+            max_age_secs,
+            op_timeout_secs,
+            MAX_REDUNDANT_SPOOLS_PER_PASS,
+            true,
+            aggressive,
+            false,
+        )
+        .await;
+        removed += pass.removed;
+        if !pass.can_continue() {
+            break;
+        }
+    }
+    removed
 }
 
 /// Run the full redundancy proof without removing anything.
@@ -1481,6 +1491,20 @@ pub(super) async fn preview_with_mode(
         true,
     )
     .await
+    .removed
+}
+
+#[derive(Default)]
+struct PassProgress {
+    removed: usize,
+    memoized: usize,
+    deferred: usize,
+}
+
+impl PassProgress {
+    fn can_continue(&self) -> bool {
+        self.deferred > 0 && (self.removed > 0 || self.memoized > 0)
+    }
 }
 
 /// `reap` with an explicit per-pass spool cap, so tests can exercise
@@ -1493,7 +1517,7 @@ async fn reap_limited(
     apply: bool,
     aggressive: bool,
     respect_cooldown: bool,
-) -> usize {
+) -> PassProgress {
     let seconds = op_timeout_secs.clamp(30, 600);
     let floor = std::time::Duration::from_secs(if max_age_secs == 0 {
         3600
@@ -1504,7 +1528,7 @@ async fn reap_limited(
     // worker pays for even the cheap gate below.
     if apply {
         if respect_cooldown && cooling_down(repo) {
-            return 0;
+            return PassProgress::default();
         }
         note_attempt(repo);
     }
@@ -1513,7 +1537,7 @@ async fn reap_limited(
     } else {
         "would be removed (preview)"
     };
-    let mut removed = 0usize;
+    let mut progress = PassProgress::default();
     let pass = async {
         let Some(gitdir) = super::absolute_git_dir(repo).await else {
             return;
@@ -1543,6 +1567,7 @@ async fn reap_limited(
             .filter(|spool| !refusal_still_holds(spool, &fingerprint))
             .collect();
         let known = total - candidates.len();
+        progress.deferred = candidates.len();
         if candidates.is_empty() {
             return;
         }
@@ -1607,7 +1632,8 @@ async fn reap_limited(
             .await
             {
                 Ok(Some(removal)) => {
-                    removed += 1;
+                    progress.removed += 1;
+                    progress.deferred -= 1;
                     eprintln!(
                         "🧹 {}: redundant epoch spool {} {verb}; {} object(s) proven published by {}{}",
                         repo.display(),
@@ -1620,11 +1646,14 @@ async fn reap_limited(
                         )
                     );
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    progress.deferred -= 1;
+                }
                 Err(error) => {
+                    progress.deferred -= 1;
                     refused += 1;
                     if apply && error.downcast_ref::<PassUnavailable>().is_none() {
-                        remember_refusal(spool, &error, &fingerprint);
+                        progress.memoized += usize::from(remember_refusal(spool, &error, &fingerprint));
                     }
                     // CHANGED 2026-11-13: one line per spool per pass came to
                     // ~55,000 journal lines a day (the memo is in-memory, so
@@ -1642,6 +1671,7 @@ async fn reap_limited(
                 }
             }
         }
+        let removed = progress.removed;
         let deferred = candidates.len() - examined;
         if removed + refused > 0 || deferred > 0 {
             eprintln!(
@@ -1653,7 +1683,7 @@ async fn reap_limited(
         }
     };
     let _ = tokio::time::timeout(std::time::Duration::from_secs(seconds), pass).await;
-    removed
+    progress
 }
 
 #[cfg(test)]

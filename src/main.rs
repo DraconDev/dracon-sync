@@ -1521,20 +1521,13 @@ async fn run_cli(cli: Cli) -> Result<()> {
                         // path reuses in-process refusal proofs to move past
                         // old permanently-refused spools and reach deferred
                         // published candidates before returning.
-                        for _ in 0..8 {
-                            let removed = git::reap_redundant_spools_for_operator(
-                                &repo,
-                                max_age,
-                                policy.stage_op_timeout_secs,
-                                policy.aggressive_epoch_spool_reclaim,
-                            )
-                            .await;
-                            redundant_total += removed;
-                            // Do not stop on a zero-removal pass: it may have
-                            // classified a large refusal set while leaving
-                            // later candidates deferred by the per-pass cap.
-                            // The bounded eight-pass envelope is the stop rule.
-                        }
+                        redundant_total += git::reap_redundant_spools_for_operator(
+                            &repo,
+                            max_age,
+                            policy.stage_op_timeout_secs,
+                            policy.aggressive_epoch_spool_reclaim,
+                        )
+                        .await;
                     }
                 }
                 if json {
