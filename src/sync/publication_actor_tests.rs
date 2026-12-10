@@ -77,7 +77,7 @@ impl Fixture {
             let hook = hooks.join("pre-push");
             std::fs::write(
                 &hook,
-                "#!/bin/sh\nset -eu\nread -r local_ref local_oid remote_ref remote_oid\nprintf '%s\\n' \"$local_oid\" > ../hook-tip\ntouch ../hook-entered\ndeadline=$(($(date +%s) + 90))\nwhile [ ! -e ../hook-release ]; do\n [ -d \"$PWD\" ] || exit 1\n [ \"$(date +%s)\" -lt \"$deadline\" ] || exit 1\n sleep 0.05\ndone\nif [ -e ../hook-reject ]; then\n echo 'Pre-push: 4-gate FAILED (fixture refusal)' >&2\n exit 1\nfi\n",
+                "#!/bin/sh\nset -eu\nread -r local_ref local_oid remote_ref remote_oid || true\nprintf '%s\\n' \"$local_oid\" > ../hook-tip\ntouch ../hook-entered\ndeadline=$(($(date +%s) + 90))\nwhile [ ! -e ../hook-release ]; do\n [ -d \"$PWD\" ] || exit 1\n [ \"$(date +%s)\" -lt \"$deadline\" ] || exit 1\n sleep 0.05\ndone\nif [ -e ../hook-reject ]; then\n echo 'Pre-push: 4-gate FAILED (fixture refusal)' >&2\n exit 1\nfi\n",
             )
             .unwrap();
             std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o755)).unwrap();
