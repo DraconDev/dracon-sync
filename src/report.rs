@@ -12104,6 +12104,7 @@ mod tests {
             auto_gc_pack_growth_bytes: crate::policy::default_auto_gc_pack_growth_bytes(),
             auto_gc_disabled: false,
             epoch_spool_max_age_secs: crate::policy::default_epoch_spool_max_age_secs(),
+            aggressive_epoch_spool_reclaim: false,
             auto_prune_stale_backup_branches: false,
             repo_sync_timeout_secs: 420,
             stage_op_timeout_secs: 60,
