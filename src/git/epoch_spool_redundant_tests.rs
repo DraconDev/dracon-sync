@@ -171,6 +171,10 @@ async fn reap(repo: &Path) -> usize {
     crate::git::reap_redundant_spools(repo, 1, 30).await
 }
 
+async fn reap_aggressive(repo: &Path) -> usize {
+    crate::git::reap_redundant_spools_with_mode(repo, 1, 30, true).await
+}
+
 #[tokio::test]
 async fn redundant_spool_is_removed() {
     let f = fixture("redundant");
@@ -496,6 +500,34 @@ async fn producer_endpoint_naming_unpublished_object_is_preserved() {
     assert_eq!(
         fs::read(f.spool.join("producer-io-stdin")).unwrap(),
         format!("{dangling}\n").as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn aggressive_reclaim_rescues_opaque_producer_endpoint_before_removal() {
+    let f = fixture("aggressive-opaque");
+    fs::write(
+        f.spool.join("producer-io-stdin"),
+        b"cpu-leases/unit.json\nopaque diagnostic bytes\n",
+    )
+    .unwrap();
+    seal(&f.spool);
+    backdate(&f.spool);
+    assert_eq!(reap_aggressive(&f.repo).await, 1);
+    assert!(!f.spool.exists());
+    let root = f.repo.join(".git/dracon-rescue/opaque-redundant");
+    let record = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("manifest.json").is_file())
+        .expect("opaque producer data must have a durable rescue record");
+    let manifest = fs::read_to_string(record.join("manifest.json")).unwrap();
+    assert!(manifest.contains("opaque-producer-endpoints"));
+    assert!(
+        fs::read_dir(record)
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("payload-")),
+        "rescue record must retain the opaque bytes"
     );
 }
 

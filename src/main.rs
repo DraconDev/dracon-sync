@@ -1496,10 +1496,11 @@ async fn run_cli(cli: Cli) -> Result<()> {
                         // redundancy proof read-only, so it reports what an
                         // apply would actually remove instead of only the
                         // inventory.
-                        redundant_total += git::preview_redundant_spools(
+                        redundant_total += git::preview_redundant_spools_with_mode(
                             &repo,
                             max_age,
                             policy.stage_op_timeout_secs,
+                            policy.aggressive_epoch_spool_reclaim,
                         )
                         .await;
                     }
@@ -1515,10 +1516,11 @@ async fn run_cli(cli: Cli) -> Result<()> {
                         // remote-tracking ref, index equal to a published
                         // tree) are removed by their own route. The qualified
                         // transaction above stays interlocked off.
-                        redundant_total += git::reap_redundant_spools(
+                        redundant_total += git::reap_redundant_spools_with_mode(
                             &repo,
                             max_age,
                             policy.stage_op_timeout_secs,
+                            policy.aggressive_epoch_spool_reclaim,
                         )
                         .await;
                     }
