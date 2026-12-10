@@ -1687,6 +1687,8 @@ async fn run_cli(cli: Cli) -> Result<()> {
                 }
             }
             let spools_ok = spool_bytes < SPOOL_BACKLOG_ALERT_BYTES;
+            let stuck_publications = daemon::load_stuck_push_repos();
+            let publication_ok = stuck_publications.is_empty();
 
             // ADDED 2026-11-13: containment. A restart loop and incoherent
             // unit memory limits are both invisible to every other row (each
@@ -1736,6 +1738,8 @@ async fn run_cli(cli: Cli) -> Result<()> {
                     spool_backlog_dirs: usize,
                     spool_backlog_bytes: u64,
                     spool_backlog_ok: bool,
+                    publication_ok: bool,
+                    publication_stuck_repos: usize,
                     /// ADDED 2026-11-13: daemon starts in the last hour.
                     daemon_starts_last_hour: usize,
                     restart_loop: bool,
@@ -1757,6 +1761,8 @@ async fn run_cli(cli: Cli) -> Result<()> {
                     spool_backlog_dirs: spool_dirs,
                     spool_backlog_bytes: spool_bytes,
                     spool_backlog_ok: spools_ok,
+                    publication_ok,
+                    publication_stuck_repos: stuck_publications.len(),
                     daemon_starts_last_hour: recent_starts,
                     restart_loop,
                     memory_limit_finding: memory_finding.as_deref(),
@@ -1881,6 +1887,26 @@ async fn run_cli(cli: Cli) -> Result<()> {
                         mk(
                             &format!(
                                 "{spool_text} — reclaim is not keeping up; see `journalctl -u dracon-sync-operator.service | grep 'spool reclaim pass'` and `dracon-sync repair spools`"
+                            ),
+                            Color::Red,
+                        ),
+                    ]);
+                }
+
+                if publication_ok {
+                    table.add_row(vec![
+                        mk("✅", Color::Green),
+                        Cell::new("Publication"),
+                        mk("no persisted stuck-push repositories", Color::Green),
+                    ]);
+                } else {
+                    table.add_row(vec![
+                        mk("❌", Color::Red),
+                        Cell::new("Publication"),
+                        mk(
+                            &format!(
+                                "{} persisted stuck-push repo(s) — see `dracon-sync repair stuck-list`",
+                                stuck_publications.len()
                             ),
                             Color::Red,
                         ),
