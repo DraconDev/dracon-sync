@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "dracon-sync"
-version = "0.114.4"
+version = "0.114.5"
 dependencies = [
  "anyhow",
  "clap",
