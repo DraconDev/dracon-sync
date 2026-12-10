@@ -1516,13 +1516,24 @@ async fn run_cli(cli: Cli) -> Result<()> {
                         // remote-tracking ref, index equal to a published
                         // tree) are removed by their own route. The qualified
                         // transaction above stays interlocked off.
-                        redundant_total += git::reap_redundant_spools_with_mode(
-                            &repo,
-                            max_age,
-                            policy.stage_op_timeout_secs,
-                            policy.aggressive_epoch_spool_reclaim,
-                        )
-                        .await;
+                        // A manual repair is allowed a bounded repeat drain.
+                        // The daemon keeps its cooldown, while this operator
+                        // path reuses in-process refusal proofs to move past
+                        // old permanently-refused spools and reach deferred
+                        // published candidates before returning.
+                        for _ in 0..8 {
+                            let removed = git::reap_redundant_spools_for_operator(
+                                &repo,
+                                max_age,
+                                policy.stage_op_timeout_secs,
+                                policy.aggressive_epoch_spool_reclaim,
+                            )
+                            .await;
+                            redundant_total += removed;
+                            if removed == 0 {
+                                break;
+                            }
+                        }
                     }
                 }
                 if json {

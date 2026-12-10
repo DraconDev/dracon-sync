@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > is the canonical record.
 
 ## [Unreleased]
+
+### Fixed
+
+- Manual spool repair now performs a bounded repeat drain using in-process refusal proofs, so an emergency operator pass can move past permanently refused old spools and reach later published candidates; daemon cooldown and safety boundaries are unchanged.
+
 ## [0.114.5] - 2026-12-10
 
 ### Fixed

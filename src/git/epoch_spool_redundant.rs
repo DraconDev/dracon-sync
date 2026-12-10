@@ -1434,6 +1434,25 @@ pub(super) async fn reap_with_mode(
         MAX_REDUNDANT_SPOOLS_PER_PASS,
         true,
         aggressive,
+        true,
+    )
+    .await
+}
+
+pub(super) async fn reap_for_operator(
+    repo: &Path,
+    max_age_secs: u64,
+    op_timeout_secs: u64,
+    aggressive: bool,
+) -> usize {
+    reap_limited(
+        repo,
+        max_age_secs,
+        op_timeout_secs,
+        MAX_REDUNDANT_SPOOLS_PER_PASS,
+        true,
+        aggressive,
+        false,
     )
     .await
 }
@@ -1459,6 +1478,7 @@ pub(super) async fn preview_with_mode(
         MAX_REDUNDANT_SPOOLS_PER_PASS,
         false,
         aggressive,
+        true,
     )
     .await
 }
@@ -1472,6 +1492,7 @@ async fn reap_limited(
     limit: usize,
     apply: bool,
     aggressive: bool,
+    respect_cooldown: bool,
 ) -> usize {
     let seconds = op_timeout_secs.clamp(30, 600);
     let floor = std::time::Duration::from_secs(if max_age_secs == 0 {
@@ -1482,7 +1503,7 @@ async fn reap_limited(
     // Housekeeping, not convergence: bound how often a repository's sync
     // worker pays for even the cheap gate below.
     if apply {
-        if cooling_down(repo) {
+        if respect_cooldown && cooling_down(repo) {
             return 0;
         }
         note_attempt(repo);
