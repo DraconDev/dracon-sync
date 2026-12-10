@@ -64,20 +64,20 @@ impl Fixture {
         // exercised. Identity is inherited, never overridden here.
         git(&repo, &["config", "branch.main.remote", "origin"]);
         git(&repo, &["config", "branch.main.merge", "refs/heads/main"]);
-        let hooks = repo.join("hooks");
+        let hooks = root.path().join("hooks");
         std::fs::create_dir(&hooks).unwrap();
         git(
             &repo,
             &["config", "core.hooksPath", hooks.to_str().unwrap()],
         );
         if blocked {
+            // The hook must also terminate if test cleanup has to remove its
+            // checkout after a hard abort. Publish the refspec evidence before
+            // signalling that the upload is blocked.
             let hook = hooks.join("pre-push");
             std::fs::write(
                 &hook,
-                // The fixture must also terminate if the test executable aborts
-                // before Rust cleanup (for example, a stack overflow). An
-                // unbounded hook outlives its deleted TempDir indefinitely.
-                "#!/bin/sh\nset -eu\ntouch ../hook-entered\ndeadline=$(($(date +%s) + 90))\nwhile [ ! -e ../hook-release ]; do\n [ -d \"$PWD\" ] || exit 1\n [ \"$(date +%s)\" -lt \"$deadline\" ] || exit 1\n sleep 0.05\ndone\n",
+                "#!/bin/sh\nset -eu\nread -r local_ref local_oid remote_ref remote_oid\nprintf '%s\\n' \"$local_oid\" > ../hook-tip\ntouch ../hook-entered\ndeadline=$(($(date +%s) + 90))\nwhile [ ! -e ../hook-release ]; do\n [ -d \"$PWD\" ] || exit 1\n [ \"$(date +%s)\" -lt \"$deadline\" ] || exit 1\n sleep 0.05\ndone\nif [ -e ../hook-reject ]; then\n echo 'Pre-push: 4-gate FAILED (fixture refusal)' >&2\n exit 1\nfi\n",
             )
             .unwrap();
             std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -118,22 +118,33 @@ impl Fixture {
 
     /// One production sync pass: commit everything and publish it.
     fn sync(&self, local: &Arc<Semaphore>, slots: &PublicationSlots) -> SyncGuard {
+        self.sync_in_mode(local, slots, false)
+    }
+
+    fn sync_in_mode(
+        &self,
+        local: &Arc<Semaphore>,
+        slots: &PublicationSlots,
+        daemon: bool,
+    ) -> SyncGuard {
         let repo = self.repo.clone();
+        let policy_path = self.root.path().join("policy.toml");
         let local = local.clone();
         let primary = slots.primary.clone();
         let heavy = slots.heavy.clone();
         SyncGuard(Some(tokio::spawn(async move {
-            let policy: SyncPolicy = toml::from_str("").unwrap();
+            let policy: SyncPolicy = toml::from_str("push_retries = 1").unwrap();
             let permit = local.clone().acquire_owned().await.unwrap();
             // The production entry owns admission: it takes publication
             // ownership when free, or commits behind the current publisher.
             let work = crate::git::push_resources::with_local_work(local, permit, async move {
+                let mut failures = HashMap::new();
                 sync_repo_with_ahead_since(
                     &repo,
                     &policy,
                     &std::collections::BTreeSet::new(),
                     120,
-                    None,
+                    Some(&mut failures),
                     false,
                     None,
                     None,
@@ -142,10 +153,30 @@ impl Fixture {
                 .await
                 .unwrap()
             });
-            crate::git::push_resources::with_test_publication_lanes(
+            let work = crate::git::push_resources::with_test_publication_lanes(
                 primary, heavy, Box::pin(work),
-            ).await
+            );
+            if daemon {
+                crate::git::push_resources::daemon_scope(policy_path, Box::pin(work)).await
+            } else {
+                Box::pin(work).await
+            }
         })))
+    }
+
+    async fn wait_for_tip_after(&self, previous: &str) -> String {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let tip = git(&self.repo, &["rev-parse", "HEAD"]);
+                if tip != previous {
+                    git(&self.repo, &["merge-base", "--is-ancestor", previous, &tip]);
+                    return tip;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("local commit did not advance the tip during publication")
     }
 
     /// Wait until this fixture's publication lease is free again, i.e. the
@@ -333,6 +364,97 @@ async fn blocked_publication_does_not_stall_cross_repo_or_same_repo_commits() {
         a.remote_tip(),
         newest,
         "publication must converge the remote on A's newest tip ({last:?})"
+    );
+}
+
+#[tokio::test]
+async fn failed_pinned_upload_does_not_blame_newer_commit() {
+    assert_failed_pin(false).await;
+}
+
+#[tokio::test]
+async fn failed_destination_upload_uses_admitted_pin_not_planned_or_newer_tip() {
+    assert_failed_pin(true).await;
+}
+
+async fn assert_failed_pin(daemon: bool) {
+    use crate::test_helpers::EnvRestorer;
+    let state = tempfile::tempdir().unwrap();
+    let path = state.path().to_str().unwrap();
+    let _ledger = EnvRestorer::new("DRACON_SYNC_STATE_DIR", path);
+    let _artifacts = EnvRestorer::new("XDG_STATE_HOME", path);
+    let _isolation = EnvRestorer::new("DRACON_SYNC_PUSH_ISOLATION", "0");
+    // Keep freeze-marker reads inside the fixture without changing the Git
+    // identity inherited by fixture commits from the operator or CI.
+    let git_config = dirs::config_dir().unwrap();
+    let home = dirs::home_dir().unwrap();
+    let dot_gitconfig = home.join(".gitconfig");
+    if dot_gitconfig.exists() {
+        std::os::unix::fs::symlink(dot_gitconfig, state.path().join(".gitconfig")).unwrap();
+    }
+    let _config = EnvRestorer::new("XDG_CONFIG_HOME", git_config.to_str().unwrap());
+    let _home = EnvRestorer::new("HOME", path);
+    let _freeze = EnvRestorer::new("DRACON_SYNC_FREEZE", "0");
+    let fixture = Fixture::new("failed-pin", true);
+    git(&fixture.repo, &["push", "origin", "main"]);
+    let baseline = fixture.remote_tip();
+    let local = Arc::new(Semaphore::new(1));
+    let slots = PublicationSlots::new();
+    std::fs::write(fixture.repo.join("data"), "first unpublished change\n").unwrap();
+
+    let planned = if daemon {
+        // Enter through the clean/ahead path. Block only publication so that
+        // the actor can make another commit after planning, before admission.
+        git(&fixture.repo, &["add", "--", "data"]);
+        git(&fixture.repo, &["commit", "-m", "initial planned tip"]);
+        Some(git(&fixture.repo, &["rev-parse", "HEAD"]))
+    } else {
+        None // The dirty entry commits and tries to publish in the same pass.
+    };
+    let admission = if daemon {
+        Some(slots.heavy.clone().try_acquire_owned().unwrap())
+    } else {
+        None
+    };
+    let first = fixture.sync_in_mode(&local, &slots, daemon);
+    let admitted = if let Some(planned) = planned {
+        fixture.wait_for("failed-pin/.git/dracon-sync.publication.json", 20).await;
+        std::fs::write(fixture.repo.join("admitted"), "edit during admission wait\n").unwrap();
+        Some(fixture.wait_for_tip_after(&planned).await)
+    } else {
+        None
+    };
+    drop(admission);
+    fixture.wait_for("hook-entered", 20).await;
+    let attempted = std::fs::read_to_string(fixture.root.path().join("hook-tip"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_ne!(attempted, baseline);
+    if let Some(admitted) = admitted {
+        assert_eq!(attempted, admitted, "the destination must use its admitted pin");
+    }
+    assert_eq!(git(&fixture.repo, &["rev-parse", "HEAD"]), attempted);
+    std::fs::write(fixture.repo.join("newer"), "edit during upload\n").unwrap();
+    let newer = fixture.wait_for_tip_after(&attempted).await;
+    assert_eq!(git(&fixture.repo, &["show", "HEAD:newer"]), "edit during upload");
+
+    std::fs::write(fixture.root.path().join("hook-reject"), "reject").unwrap();
+    fixture.released();
+    assert_eq!(
+        first.join(60).await,
+        if daemon { SyncOutcome::PushPaused } else { SyncOutcome::PushFailed }
+    );
+    assert_eq!(fixture.remote_tip(), baseline, "the hook must reject the upload");
+    assert_eq!(git(&fixture.repo, &["rev-parse", "HEAD"]), newer);
+    let failure = crate::daemon::get_stuck_push_info(&fixture.repo).expect("rejection is recorded");
+    assert_eq!(failure.destination_managed, daemon);
+    assert_eq!(failure.failed_tip.as_deref(), Some(attempted.as_str()));
+    assert_eq!(failure.consecutive_failures, 1);
+    assert_eq!(
+        crate::daemon::stuck_decision(&failure, failure.last_error_at, 1, 300, Some(&newer)),
+        crate::daemon::StuckDecision::Retry,
+        "a newer unattempted revision must not inherit exhaustion"
     );
 }
 
