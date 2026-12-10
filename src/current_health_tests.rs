@@ -370,6 +370,7 @@ fn exhausted_publication_budget_is_not_hidden_by_local_commit_activity() {
             version: 1,
             written_at: 100,
             mode: "running".into(),
+            memory_admission_held: None,
             repos: [(
                 std::path::PathBuf::from(&row.repo),
                 RepoEvidence {

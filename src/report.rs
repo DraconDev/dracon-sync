@@ -12909,6 +12909,7 @@ mod tests {
             version: 1,
             written_at: 140,
             mode: "running".into(),
+            memory_admission_held: None,
             repos: Default::default(),
         };
         snapshot.repos.insert(
@@ -12942,6 +12943,7 @@ mod tests {
             version: 1,
             written_at: 100,
             mode: "running".into(),
+            memory_admission_held: None,
             repos: BTreeMap::from([
                 (
                     PathBuf::from("/tmp/dracon-platform"),
