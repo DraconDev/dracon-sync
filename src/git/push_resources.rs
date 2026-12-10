@@ -27,6 +27,7 @@ struct LocalWork {
 /// Retained by the isolated unit across asynchronous cancellation cleanup.
 pub(super) struct RunningPush {
     _fleet: OwnedSemaphorePermit,
+    _heavy: Option<OwnedSemaphorePermit>,
     _repo: super::repo_maintenance::PushActivity,
 }
 
@@ -39,40 +40,23 @@ tokio::task_local! {
     #[cfg(test)]
     static TEST_ADMISSION: Arc<Semaphore>;
     #[cfg(test)]
-    static TEST_SHORT_ADMISSION: Arc<Semaphore>;
+    static TEST_HEAVY_ADMISSION: Arc<Semaphore>;
 }
 
-// Normal admission still reserves both permits for a heavy push. An extra
-// short push can overlap it when the host can absorb another process.
+// Two publications total, at most one heavyweight publication. Heavy
+// waiters acquire their own FIFO ticket BEFORE joining the fleet FIFO: a
+// second heavy upload can neither occupy the short slot nor block its queue.
 static PUBLICATION_ADMISSION: OnceLock<Arc<Semaphore>> = OnceLock::new();
-static SHORT_PUBLICATION: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static HEAVY_PUBLICATION: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
-async fn acquire_publication(
-    primary: Arc<Semaphore>,
-    weight: u32,
-    overflow: Option<&Arc<Semaphore>>,
-    can_overlap: impl Fn() -> bool,
-) -> Result<OwnedSemaphorePermit> {
-    let normal = primary.acquire_many_owned(weight);
-    let Some(overflow) = overflow else {
-        return normal
-            .await
-            .context("publication admission semaphore closed");
-    };
-    tokio::select! {
-        biased;
-        permit = normal => permit.context("publication admission semaphore closed"),
-        permit = async {
-            loop {
-                if can_overlap() {
-                    if let Ok(permit) = overflow.clone().try_acquire_owned() {
-                        break permit;
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        } => Ok(permit),
+fn heavy_admission() -> Arc<Semaphore> {
+    #[cfg(test)]
+    if let Ok(test) = TEST_HEAVY_ADMISSION.try_with(Arc::clone) {
+        return test;
     }
+    HEAVY_PUBLICATION
+        .get_or_init(|| Arc::new(Semaphore::new(1)))
+        .clone()
 }
 
 fn publication_admission() -> Arc<Semaphore> {
@@ -107,13 +91,13 @@ pub(crate) async fn with_test_publication_admission<T>(
 }
 
 #[cfg(test)]
-pub(crate) async fn with_test_short_publication_admission<T>(
+pub(crate) async fn with_test_publication_lanes<T>(
     primary: Arc<Semaphore>,
-    short: Arc<Semaphore>,
+    heavy: Arc<Semaphore>,
     work: impl Future<Output = T>,
 ) -> T {
     TEST_ADMISSION
-        .scope(primary, TEST_SHORT_ADMISSION.scope(short, work))
+        .scope(primary, TEST_HEAVY_ADMISSION.scope(heavy, work))
         .await
 }
 
@@ -376,7 +360,6 @@ pub(super) async fn command<T>(
 
     let queued = crate::daemon::scheduler_evidence::publication_queued(repo);
     let small = SMALL_PUBLICATION.try_with(|small| *small).unwrap_or(false);
-    let weight = if small { 1 } else { 2 };
     let held = || {
         POLICY_PATH
             .try_with(|path| {
@@ -391,28 +374,26 @@ pub(super) async fn command<T>(
         }
         // Wait for pending repack before taking any fleet capacity.
         let push = super::repo_maintenance::begin_push(repo).await?;
-        #[cfg(test)]
-        let fixture_short = TEST_SHORT_ADMISSION.try_with(Arc::clone).ok();
-        #[cfg(not(test))]
-        let fixture_short: Option<Arc<Semaphore>> = None;
-        let overflow = small
-            .then(|| {
-                fixture_short.clone().or_else(|| {
-                    daemon_publication()
-                        .then(|| SHORT_PUBLICATION.get_or_init(|| Arc::new(Semaphore::new(1))).clone())
-                })
-            })
-            .flatten();
-        let admission = acquire_publication(publication_admission(), weight, overflow.as_ref(), || {
-            !held()
-                && (fixture_short.is_some() || crate::daemon::memory_admission::short_push_headroom())
-        })
-        .await?;
+        let heavy = if small {
+            None
+        } else {
+            Some(
+                heavy_admission()
+                    .acquire_owned()
+                    .await
+                    .context("heavy publication lane closed")?,
+            )
+        };
+        let admission = publication_admission()
+            .acquire_owned()
+            .await
+            .context("publication admission semaphore closed")?;
         // Pressure or a manual pause may have arrived while this command
         // waited behind another publication.
         if !held() {
             break RunningPush {
                 _fleet: admission,
+                _heavy: heavy,
                 _repo: push,
             };
         }
