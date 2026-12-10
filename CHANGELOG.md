@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > is the canonical record.
 
 ## [Unreleased]
+
+### Fixed
+
+- Publication admission now reserves a dedicated heavyweight lane, so a second long push cannot monopolize all publication capacity or block short/aging repositories; memory pressure still blocks new work fail-closed.
+- Stuck-ahead and dispatch-starvation notifications no longer page as push failures while memory admission is held without a recorded failed attempt; health exposes the memory-admission dimension separately.
+
 ## [0.114.6] - 2026-12-10
 
 ### Fixed
