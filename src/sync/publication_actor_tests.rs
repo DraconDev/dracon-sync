@@ -221,7 +221,7 @@ impl SyncGuard {
 #[tokio::test]
 async fn abandoned_fixture_hook_exits_when_its_checkout_disappears() {
     let fixture = Fixture::new("abandoned", true);
-    let mut child = tokio::process::Command::new(fixture.repo.join("hooks/pre-push"))
+    let mut child = tokio::process::Command::new(fixture.root.path().join("hooks/pre-push"))
         .current_dir(&fixture.repo)
         .kill_on_drop(true)
         .spawn()
@@ -418,7 +418,9 @@ async fn assert_failed_pin(daemon: bool) {
     };
     let first = fixture.sync_in_mode(&local, &slots, daemon);
     let admitted = if let Some(planned) = planned {
-        fixture.wait_for("failed-pin/.git/dracon-sync.publication.json", 20).await;
+        fixture
+            .wait_for("failed-pin/.git/dracon-sync.publication.json", 20)
+            .await;
         std::fs::write(fixture.repo.join("admitted"), "edit during admission wait\n").unwrap();
         Some(fixture.wait_for_tip_after(&planned).await)
     } else {
@@ -432,20 +434,32 @@ async fn assert_failed_pin(daemon: bool) {
         .to_owned();
     assert_ne!(attempted, baseline);
     if let Some(admitted) = admitted {
-        assert_eq!(attempted, admitted, "the destination must use its admitted pin");
+        assert_eq!(
+            attempted, admitted,
+            "the destination must use its admitted pin"
+        );
     }
     assert_eq!(git(&fixture.repo, &["rev-parse", "HEAD"]), attempted);
     std::fs::write(fixture.repo.join("newer"), "edit during upload\n").unwrap();
     let newer = fixture.wait_for_tip_after(&attempted).await;
-    assert_eq!(git(&fixture.repo, &["show", "HEAD:newer"]), "edit during upload");
+    assert_eq!(
+        git(&fixture.repo, &["show", "HEAD:newer"]),
+        "edit during upload"
+    );
 
     std::fs::write(fixture.root.path().join("hook-reject"), "reject").unwrap();
     fixture.released();
+    let expected = if daemon {
+        SyncOutcome::PushPaused
+    } else {
+        SyncOutcome::PushFailed
+    };
+    assert_eq!(first.join(60).await, expected);
     assert_eq!(
-        first.join(60).await,
-        if daemon { SyncOutcome::PushPaused } else { SyncOutcome::PushFailed }
+        fixture.remote_tip(),
+        baseline,
+        "the hook must reject the upload"
     );
-    assert_eq!(fixture.remote_tip(), baseline, "the hook must reject the upload");
     assert_eq!(git(&fixture.repo, &["rev-parse", "HEAD"]), newer);
     let failure = crate::daemon::get_stuck_push_info(&fixture.repo).expect("rejection is recorded");
     assert_eq!(failure.destination_managed, daemon);
