@@ -2471,9 +2471,11 @@ async fn run_publication_actor<'a>(
     }
     ok_report.map(|report| PublicationRound {
         report,
-        failed_tip: (plan.failed_targets.len() == 1)
-            .then(|| plan.failed_targets.into_iter().next())
-            .flatten(),
+        failed_tip: if plan.failed_targets.len() == 1 {
+            plan.failed_targets.into_iter().next()
+        } else {
+            None
+        },
         destination_managed: plan.queue.is_some(),
     })
 }
@@ -4850,7 +4852,7 @@ async fn stage_commit_and_push(
                         repo.display(),
                         hosts.join(", ")
                     );
-                    crate::daemon::record_push_transient_outage(repo, failed_tip.as_deref(), &msg);
+                    crate::daemon::record_push_transient_outage(repo, &msg);
                     return Ok(Some(SyncOutcome::PushPaused));
                 }
                 eprintln!("⚠️ push failed for {} (remotes: {})", repo.display(), names);
@@ -6614,7 +6616,7 @@ async fn handle_ahead_push(ctx: &mut SyncContext<'_>, svc: &GitService) -> Resul
                         ctx.repo.display(),
                         hosts.join(", ")
                     );
-                    crate::daemon::record_push_transient_outage(ctx.repo, failed_tip.as_deref(), &msg);
+                    crate::daemon::record_push_transient_outage(ctx.repo, &msg);
                     return Ok(PushReport::AllPaused);
                 }
                 if let Some(detail) = hook_detail.as_deref() {

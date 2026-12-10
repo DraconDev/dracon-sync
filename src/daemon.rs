@@ -6668,7 +6668,7 @@ pub(crate) fn record_push_attempt_error(repo: &Path, error: &anyhow::Error) {
     // two repos → latched pause + tray storm for a self-healed cause).
     if crate::git::is_transient_forge_outage(&msg) || crate::git::is_transient_network_outage(&msg)
     {
-        record_push_transient_outage(repo, None, &msg);
+        record_push_transient_outage(repo, &msg);
         return;
     }
     record_push_failure(repo, None, &msg);
@@ -6679,7 +6679,7 @@ pub(crate) fn record_push_attempt_error(repo: &Path, error: &anyhow::Error) {
 /// entry keeps the repo on the 5-minute retry throttle (via last_error_at)
 /// and in `stuck-list` output with a truthful cause, but consecutive_failures
 /// never reaches the Exhausted arm on infra alone.
-pub(crate) fn record_push_transient_outage(repo: &Path, failed_tip: Option<&str>, error: &str) {
+pub(crate) fn record_push_transient_outage(repo: &Path, error: &str) {
     let _guard = lock_stuck_ledger();
     push_history::record(repo, false); // R3-L11: serialize ledger RMW.
     let mut repos = load_stuck_push_repos();
@@ -6696,10 +6696,8 @@ pub(crate) fn record_push_transient_outage(repo: &Path, failed_tip: Option<&str>
             failed_tip: None,
             destination_managed: false,
         });
-    if stuck_tip_is_superseded(entry, failed_tip) {
-        entry.consecutive_failures = 0;
-    }
-    entry.failed_tip = failed_tip.map(str::to_owned);
+    // Visibility only. Do not move a previous counted failure or its
+    // budget onto a different revision during a forge-wide incident.
     entry.destination_managed = false;
     entry.last_error = crate::ownership::redact_url_credentials(error);
     entry.last_error_at = now;
