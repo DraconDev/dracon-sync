@@ -1694,6 +1694,8 @@ async fn run_cli(cli: Cli) -> Result<()> {
             let spools_ok = spool_bytes < SPOOL_BACKLOG_ALERT_BYTES;
             let stuck_publications = daemon::load_stuck_push_repos();
             let publication_ok = stuck_publications.is_empty();
+            let memory_admission_held = daemon::scheduler_evidence::load()
+                .and_then(|snapshot| snapshot.memory_admission_held);
 
             // ADDED 2026-11-13: containment. A restart loop and incoherent
             // unit memory limits are both invisible to every other row (each
@@ -1745,6 +1747,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
                     spool_backlog_ok: bool,
                     publication_ok: bool,
                     publication_stuck_repos: usize,
+                    memory_admission_held: Option<bool>,
                     /// ADDED 2026-11-13: daemon starts in the last hour.
                     daemon_starts_last_hour: usize,
                     restart_loop: bool,
@@ -1768,6 +1771,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
                     spool_backlog_ok: spools_ok,
                     publication_ok,
                     publication_stuck_repos: stuck_publications.len(),
+                    memory_admission_held,
                     daemon_starts_last_hour: recent_starts,
                     restart_loop,
                     memory_limit_finding: memory_finding.as_deref(),
@@ -1917,6 +1921,13 @@ async fn run_cli(cli: Cli) -> Result<()> {
                         ),
                     ]);
                 }
+
+                let (icon, text, color) = match memory_admission_held {
+                    Some(true) => ("⚠️", "holding new uploads and inspections", Color::Yellow),
+                    Some(false) => ("✅", "admission open", Color::Green),
+                    None => ("?", "no fresh scheduler observation", Color::DarkGrey),
+                };
+                table.add_row(vec![mk(icon, color), Cell::new("Memory"), mk(text, color)]);
 
                 let mut problems: Vec<String> = Vec::new();
                 if restart_loop {

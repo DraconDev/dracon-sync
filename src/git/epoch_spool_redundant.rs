@@ -310,22 +310,56 @@ fn rescue_opaque_producer_files(
         return Ok(None);
     }
     const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
-    let rescue_root = gitdir.join("dracon-rescue").join("opaque-redundant");
-    fs::create_dir_all(&rescue_root)?;
+    const MAX_RECORD_BYTES: u64 = 32 * 1024 * 1024;
+    ensure!(files.len() <= 256, "too many opaque producer endpoints");
+    let rescue = gitdir.join("dracon-rescue");
+    let rescue_root = rescue.join("opaque-redundant");
+    for directory in [&rescue, &rescue_root] {
+        match fs::create_dir(directory) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error.into()),
+        }
+        let metadata = fs::symlink_metadata(directory)?;
+        ensure!(metadata.is_dir(), "rescue path is not a real directory");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0,
+                "rescue directory has unsafe ownership or permissions"
+            );
+        }
+        File::open(directory.parent().context("missing rescue parent")?)?.sync_all()?;
+    }
     let temp = tempfile::Builder::new()
         .prefix("record-")
         .tempdir_in(&rescue_root)?;
     let mut manifest = Vec::new();
+    let mut remaining = MAX_RECORD_BYTES;
     for (index, source) in files.iter().enumerate() {
-        let metadata = fs::symlink_metadata(source)?;
+        let limit = remaining.min(MAX_FILE_BYTES);
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(source)?;
+        let metadata = file.metadata()?;
         ensure!(metadata.is_file(), "opaque producer endpoint is not a regular file");
-        ensure!(metadata.len() <= MAX_FILE_BYTES, "opaque producer endpoint exceeds rescue budget");
-        let bytes = fs::read(source)?;
+        ensure!(metadata.len() <= limit, "opaque producer endpoint exceeds rescue budget");
+        let mut bytes = Vec::new();
+        file.take(limit + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 == metadata.len(), "producer endpoint changed during rescue");
+        remaining -= bytes.len() as u64;
         let mut digest = Sha256::new();
         digest.update(&bytes);
         let target = temp.path().join(format!("payload-{index:04}"));
         fs::write(&target, &bytes)?;
         File::open(&target)?.sync_all()?;
+        ensure!(fs::read(&target)? == bytes, "opaque rescue copy did not verify");
         manifest.push(serde_json::json!({
             "source_name": source.file_name().map(|name| name.as_encoded_bytes().to_vec()),
             "bytes": bytes.len(),
@@ -344,9 +378,9 @@ fn rescue_opaque_producer_files(
         }))?,
     )?;
     File::open(&record)?.sync_all()?;
-    let path = temp.keep();
+    File::open(temp.path())?.sync_all()?;
     File::open(&rescue_root)?.sync_all()?;
-    Ok(Some(path))
+    Ok(Some(temp.keep()))
 }
 
 /// Read-only Git plumbing with a controlled environment.
@@ -823,20 +857,16 @@ fn only_known_files(
                     if known {
                         continue;
                     }
-                    if aggressive {
-                        opaque.push(entry.path());
-                        continue;
-                    }
+                    // A recognized unproven name may be a recovery root.
+                    // Saving the name alone would not preserve its object.
                     return Err(NotYetPublished(
                         "producer endpoint names neither a published object nor this spool's own retained pack",
                     )
                     .into());
                 }
-                Err(error) if aggressive => {
+                Err(_) if aggressive => {
                     // Opaque endpoint bytes are rescued after the complete
-                    // Git-object/index proof succeeds. Strict mode retains the
-                    // old fail-closed behavior.
-                    let _ = error;
+                    // Git-object/index proof succeeds.
                     opaque.push(entry.path());
                     continue;
                 }
@@ -1407,6 +1437,7 @@ async fn remove_if_redundant(
         }));
     }
     append_ledger(gitdir, &intent)?;
+    ensure!(owner.still_owned() && !protected(spool), "spool retention changed after rescue");
     fs::remove_dir_all(spool).context("spool removal failed; spool preserved")?;
     File::open(gitdir)?
         .sync_all()
@@ -1447,17 +1478,19 @@ pub(super) async fn reap_for_operator(
     op_timeout_secs: u64,
     aggressive: bool,
 ) -> usize {
+    drain_for_operator(repo, max_age_secs, op_timeout_secs, aggressive, MAX_REDUNDANT_SPOOLS_PER_PASS).await
+}
+
+async fn drain_for_operator(
+    repo: &Path,
+    max_age_secs: u64,
+    op_timeout_secs: u64,
+    aggressive: bool,
+    pass_limit: usize,
+) -> usize {
     let mut removed = 0;
     for _ in 0..8 {
-        let pass = reap_limited(
-            repo,
-            max_age_secs,
-            op_timeout_secs,
-            MAX_REDUNDANT_SPOOLS_PER_PASS,
-            true,
-            aggressive,
-            false,
-        )
+        let pass = reap_limited(repo, max_age_secs, op_timeout_secs, pass_limit, true, aggressive, false)
         .await;
         removed += pass.removed;
         if !pass.can_continue() {

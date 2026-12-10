@@ -11018,7 +11018,9 @@ pub(crate) async fn run_daemon(
             persist_now,
             scheduler_evidence::epoch(),
         );
-        if memory_admission::held() {
+        let memory_held = memory_admission::held();
+        evidence.memory_admission_held = Some(memory_held);
+        if memory_held {
             for (repo, (reason, started)) in &dispatch_holds {
                 if reason == PRESSURE_PROBE_HOLD {
                     let row = evidence.repos.entry(repo.clone()).or_default();
@@ -11088,10 +11090,27 @@ pub(crate) async fn run_daemon(
                 // command) is already in the tray — skip the duplicate.
                 // The throttle slot is NOT burned, so unpausing pages
                 // promptly. Under-budget retries keep the early warning.
-                let paused = get_stuck_push_info(repo).is_some_and(|info| {
+                let failure = get_stuck_push_info(repo);
+                let paused = failure.as_ref().is_some_and(|info| {
                     stuck_ahead_covered_by_pause(info.consecutive_failures, policy.push_max_retries)
                 });
-                if paused {
+                if !failure.as_ref().is_some_and(|info| info.last_error_at > 0) {
+                    // Age without a failed attempt is scheduler delay, not an
+                    // inferred push error. Keep it visible in `repos`, with
+                    // the fleet memory hold exposed separately in `health`.
+                    if !memory_held && notify_throttled_escalating(
+                        &mut remote_notify_cooldowns,
+                        &mut remote_notify_streaks,
+                        &format!("publication-delayed-{}", repo.display()),
+                        Duration::from_secs(1800),
+                        NOTIFY_ESCALATION_CAP,
+                    ) {
+                        eprintln!(
+                            "⏳ {} publication delayed: {verified_ahead} unpublished commit(s), no push failure recorded",
+                            repo.display()
+                        );
+                    }
+                } else if paused {
                     if debug_enabled() {
                         eprintln!(
                             "🐛 {} stuck-ahead alert suppressed (push already Exhausted-paused; Push Stuck page stands)",
@@ -11175,9 +11194,10 @@ pub(crate) async fn run_daemon(
                 let dispatch_age = last_dispatch
                     .get(repo)
                     .map(|t| notification_now.saturating_duration_since(*t));
-                if dispatch_holds
-                    .get(repo)
-                    .is_some_and(|(reason, _)| reason == PRESSURE_PROBE_HOLD)
+                if memory_held
+                    || dispatch_holds
+                        .get(repo)
+                        .is_some_and(|(reason, _)| reason == PRESSURE_PROBE_HOLD)
                     || !dispatch_starved_past_boot_grace(scheduler_epoch.elapsed())
                     || !dispatch_starved(dirty_age, dispatch_age)
                 {

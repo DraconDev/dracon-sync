@@ -956,7 +956,7 @@ fn expire_cooldown(repo: &Path) {
 
 async fn reap_one(repo: &Path) -> usize {
     expire_cooldown(repo);
-    reap_limited(repo, 1, 30, 1, true, false, true).await
+    reap_limited(repo, 1, 30, 1, true, false, true).await.removed
 }
 
 /// A second spool of the same fixture repository, provably redundant.
@@ -996,6 +996,16 @@ async fn an_unprovable_oldest_spool_does_not_starve_the_backlog() {
     );
     assert!(!newer.exists());
     assert!(f.spool.exists(), "the legacy spool is still preserved");
+}
+
+#[tokio::test]
+async fn operator_drain_continues_after_a_pass_that_only_memoizes_refusals() {
+    let f = fixture("oldest-unfenced");
+    backdate(&f.spool);
+    let newer = sibling_redundant_spool(&f, "newer-published");
+    assert_eq!(drain_for_operator(&f.repo, 1, 30, false, 1).await, 1);
+    assert!(f.spool.exists());
+    assert!(!newer.exists());
 }
 
 #[tokio::test]

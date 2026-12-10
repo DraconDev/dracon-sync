@@ -384,19 +384,29 @@ pub(super) async fn command<T>(
                     .context("heavy publication lane closed")?,
             )
         };
-        let admission = publication_admission()
+        let fleet = publication_admission();
+        let admission = fleet
+            .clone()
             .acquire_owned()
             .await
             .context("publication admission semaphore closed")?;
-        // Pressure or a manual pause may have arrived while this command
-        // waited behind another publication.
-        if !held() {
+        // Preserve the host/slice headroom check for a heavy/short overlap.
+        // No lane may admit work during a maintenance freeze or memory hold.
+        let heavy_overlap = fleet.available_permits() == 0
+            && (heavy.is_some() || heavy_admission().available_permits() == 0);
+        let allowed = !held()
+            && (!daemon_publication()
+                || !heavy_overlap
+                || crate::daemon::memory_admission::short_push_headroom());
+        if allowed {
             break RunningPush {
                 _fleet: admission,
                 _heavy: heavy,
                 _repo: push,
             };
         }
+        drop((admission, heavy, push));
+        tokio::time::sleep(Duration::from_secs(2)).await;
     };
     let _running = queued.started();
     let running = Arc::new(running);

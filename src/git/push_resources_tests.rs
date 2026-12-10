@@ -206,37 +206,41 @@ fn repository_maintenance_is_isolated_like_pushes_and_hooks() {
 }
 
 #[tokio::test]
-async fn short_publication_can_use_one_extra_slot_when_memory_allows() {
-    let primary = Arc::new(Semaphore::new(2));
-    let extra = Arc::new(Semaphore::new(1));
-    let long = acquire_publication(primary.clone(), 2, None, || true)
-        .await
-        .unwrap();
-    let mut pressured = Box::pin(acquire_publication(
-        primary.clone(),
-        1,
-        Some(&extra),
-        || false,
-    ));
-    assert!(futures::poll!(&mut pressured).is_pending());
-    drop(pressured);
-    let short = acquire_publication(primary.clone(), 1, Some(&extra), || true)
-        .await
-        .unwrap();
-    assert_eq!(extra.available_permits(), 0);
-    let mut another = Box::pin(acquire_publication(
-        primary.clone(),
-        1,
-        Some(&extra),
-        || true,
-    ));
-    let mut heavy = Box::pin(acquire_publication(primary.clone(), 2, None, || true));
-    assert!(futures::poll!(&mut another).is_pending());
-    assert!(futures::poll!(&mut heavy).is_pending());
-    drop(another);
-    drop(short);
-    drop(long);
-    drop(heavy.await.unwrap());
+async fn waiting_heavy_publishers_cannot_block_the_short_lane() {
+    let root = tempfile::tempdir().unwrap();
+    let make_repo = |name| {
+        let repo = root.path().join(name);
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        repo
+    };
+    let a = make_repo("heavy-a");
+    let b = make_repo("heavy-b");
+    let c = make_repo("short-c");
+    let d = make_repo("short-d");
+    with_test_publication_lanes(
+        Arc::new(Semaphore::new(2)),
+        Arc::new(Semaphore::new(1)),
+        background_pushes(async {
+            let mut first = Box::pin(command(&a, &["push"], std::future::pending::<Result<()>>()));
+            assert!(futures::poll!(&mut first).is_pending());
+            let mut second = Box::pin(command(&b, &["push"], async { Ok(()) }));
+            assert!(futures::poll!(&mut second).is_pending());
+            let mut short = Box::pin(sized_publication(
+                true,
+                command(&c, &["push"], std::future::pending::<Result<()>>()),
+            ));
+            assert!(futures::poll!(&mut short).is_pending());
+            assert_eq!(publication_admission().available_permits(), 0);
+            let mut extra = Box::pin(sized_publication(true, command(&d, &["push"], async { Ok(()) })));
+            assert!(futures::poll!(&mut extra).is_pending(), "never overbook the fleet");
+            drop(short);
+            assert!(futures::poll!(&mut extra).is_ready());
+            assert!(futures::poll!(&mut second).is_pending());
+            drop(first);
+            assert!(matches!(futures::poll!(&mut second), Poll::Ready(Ok(()))));
+        }),
+    )
+    .await;
 }
 
 #[test]

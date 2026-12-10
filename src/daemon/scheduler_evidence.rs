@@ -240,6 +240,8 @@ pub(crate) struct Snapshot {
     pub version: u32,
     pub written_at: u64,
     pub mode: String,
+    #[serde(default)]
+    pub memory_admission_held: Option<bool>,
     pub repos: BTreeMap<PathBuf, RepoEvidence>,
 }
 impl Snapshot {
@@ -248,6 +250,7 @@ impl Snapshot {
             version: 1,
             written_at: epoch(),
             mode: mode.into(),
+            memory_admission_held: None,
             repos: BTreeMap::new(),
         }
     }
@@ -372,6 +375,7 @@ pub(super) fn build(inputs: Inputs<'_>, now: Instant, written_at: u64) -> Snapsh
         version: 1,
         written_at,
         mode: "running".into(),
+        memory_admission_held: None,
         repos,
     }
 }

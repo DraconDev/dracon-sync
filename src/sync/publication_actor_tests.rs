@@ -10,14 +10,14 @@ use tokio::sync::Semaphore;
 
 struct PublicationSlots {
     primary: Arc<Semaphore>,
-    short: Arc<Semaphore>,
+    heavy: Arc<Semaphore>,
 }
 
 impl PublicationSlots {
     fn new() -> Self {
         Self {
             primary: Arc::new(Semaphore::new(2)),
-            short: Arc::new(Semaphore::new(1)),
+            heavy: Arc::new(Semaphore::new(1)),
         }
     }
 }
@@ -121,7 +121,7 @@ impl Fixture {
         let repo = self.repo.clone();
         let local = local.clone();
         let primary = slots.primary.clone();
-        let short = slots.short.clone();
+        let heavy = slots.heavy.clone();
         SyncGuard(Some(tokio::spawn(async move {
             let policy: SyncPolicy = toml::from_str("").unwrap();
             let permit = local.clone().acquire_owned().await.unwrap();
@@ -142,8 +142,8 @@ impl Fixture {
                 .await
                 .unwrap()
             });
-            crate::git::push_resources::with_test_short_publication_admission(
-                primary, short, Box::pin(work),
+            crate::git::push_resources::with_test_publication_lanes(
+                primary, heavy, Box::pin(work),
             ).await
         })))
     }
