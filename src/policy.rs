@@ -723,6 +723,16 @@ pub(crate) struct SyncPolicy {
     /// Default: 3600s.
     #[serde(default = "default_epoch_spool_max_age_secs")]
     pub(crate) epoch_spool_max_age_secs: u64,
+    /// ADDED 2026-12-10: opt-in recovery-backed cleanup for aged redundant
+    /// spools whose Git objects are fully proven published but whose producer
+    /// endpoint files contain opaque diagnostics. The endpoint bytes are
+    /// copied into `dracon-rescue/opaque-redundant` before removal. This does
+    /// not weaken the object/index reachability proof and never removes a
+    /// live, unique, or unpublished Git object.
+    /// Default: false; enable only with the operator's explicit storage
+    /// maintenance decision.
+    #[serde(default)]
+    pub(crate) aggressive_epoch_spool_reclaim: bool,
     /// ADDED 2026-07-29 (v0.113.10): opt-in janitor for stale
     /// daemon-created branches (`backup/pre-sync-largeblob-fix-*`,
     /// `daemon-standalone`) plus orphaned remote-tracking refs
@@ -2487,6 +2497,7 @@ mod tests {
         "auto_gc_loose_threshold_bytes",
         "auto_gc_pack_growth_bytes",
         "epoch_spool_max_age_secs",
+        "aggressive_epoch_spool_reclaim",
         "auto_github_private",
         "auto_github_private_account",
         "auto_harden_with_warden",

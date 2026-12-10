@@ -97,6 +97,15 @@ pub(crate) async fn reap_redundant_spools(
     redundant::reap(repo, max_age_secs, op_timeout_secs).await
 }
 
+pub(crate) async fn reap_redundant_spools_with_mode(
+    repo: &Path,
+    max_age_secs: u64,
+    op_timeout_secs: u64,
+    aggressive: bool,
+) -> usize {
+    redundant::reap_with_mode(repo, max_age_secs, op_timeout_secs, aggressive).await
+}
+
 /// Read-only preview of `reap_redundant_spools`: runs the full proof and
 /// reports how many spools a pass would remove, removing nothing.
 pub(crate) async fn preview_redundant_spools(
@@ -105,6 +114,15 @@ pub(crate) async fn preview_redundant_spools(
     op_timeout_secs: u64,
 ) -> usize {
     redundant::preview(repo, max_age_secs, op_timeout_secs).await
+}
+
+pub(crate) async fn preview_redundant_spools_with_mode(
+    repo: &Path,
+    max_age_secs: u64,
+    op_timeout_secs: u64,
+    aggressive: bool,
+) -> usize {
+    redundant::preview_with_mode(repo, max_age_secs, op_timeout_secs, aggressive).await
 }
 
 /// Prepare and verify a recovery record for one named spool while keeping
