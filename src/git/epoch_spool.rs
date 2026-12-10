@@ -98,6 +98,15 @@ pub(crate) async fn reap_redundant_spools_with_mode(
     redundant::reap_with_mode(repo, max_age_secs, op_timeout_secs, aggressive).await
 }
 
+pub(crate) async fn reap_redundant_spools_for_operator(
+    repo: &Path,
+    max_age_secs: u64,
+    op_timeout_secs: u64,
+    aggressive: bool,
+) -> usize {
+    redundant::reap_for_operator(repo, max_age_secs, op_timeout_secs, aggressive).await
+}
+
 /// Read-only preview of `reap_redundant_spools`: runs the full proof and
 /// reports how many spools a pass would remove, removing nothing.
 pub(crate) async fn preview_redundant_spools_with_mode(
