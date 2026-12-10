@@ -26,6 +26,7 @@
 
 use super::ownership::ReclaimOwner;
 use anyhow::{ensure, Context, Result};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -342,7 +343,7 @@ fn rescue_opaque_producer_files(
         }))?,
     )?;
     File::open(&record)?.sync_all()?;
-    let path = temp.keep()?;
+    let path = temp.keep();
     File::open(&rescue_root)?.sync_all()?;
     Ok(Some(path))
 }

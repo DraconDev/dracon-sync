@@ -2358,6 +2358,7 @@ pub(crate) fn test_sync_policy() -> SyncPolicy {
         auto_gc_pack_growth_bytes: default_auto_gc_pack_growth_bytes(),
         auto_gc_disabled: false,
         epoch_spool_max_age_secs: default_epoch_spool_max_age_secs(),
+        aggressive_epoch_spool_reclaim: false,
         repo_sync_timeout_secs: 420,
         stage_op_timeout_secs: 60,
         stage_cooldown_secs: 3600,
