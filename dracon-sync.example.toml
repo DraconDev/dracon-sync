@@ -470,17 +470,16 @@ auto_create = false
 # =============================================================================
 #  SECTION 9: STANDARD FILES
 # =============================================================================
-# AGPL v3 LICENSE is auto-copied to every new repo during sync.
-# This ensures all Dracon repos carry the same copyleft license.
-# You own the copyright → you're the only one who can sell commercial licenses.
+# MIT LICENSE is auto-copied to every new repo during sync.
+# This ensures all Dracon repos carry the same permissive license.
 # Templates live in ~/.dracon/utilities/sync/templates/ (auto-resolved from short form).
 # Files are only copied if the target does not exist (overwrite = false, the default).
 #
 # Short form — filename only (resolves to templates/{name}):
-# This is the generic starter for external users: only AGPL LICENSE is added.
+# This is the generic starter for external users: only the MIT LICENSE is added.
 # standard_files = ["LICENSE"]
 #
-# Auto-copy during sync (default: true — ensures new repos always get AGPL):
+# Auto-copy during sync (default: true — ensures new repos always get a LICENSE):
 # standard_files_auto = true
 #
 # Dracon-specific optional file: FUNDING.yml is not part of the generic

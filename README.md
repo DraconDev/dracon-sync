@@ -208,4 +208,4 @@ future commits. Shrinking existing Git history requires a separate migration.
 - [External storage planning and experimental operations](https://github.com/DraconDev/dracon-sync-background-auto-commit-multi-remote/blob/main/docs/storage-planning.md)
 - [Security policy](https://github.com/DraconDev/dracon-sync-background-auto-commit-multi-remote/blob/main/SECURITY.md)
 
-Licensed under [AGPL-3.0-only](https://github.com/DraconDev/dracon-sync-background-auto-commit-multi-remote/blob/main/LICENSE).
+Licensed under [MIT](https://github.com/DraconDev/dracon-sync-background-auto-commit-multi-remote/blob/main/LICENSE).

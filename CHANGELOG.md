@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > is the canonical record.
 
 ## [Unreleased]
+
+### Changed
+
+- License changed from AGPL-3.0-only to MIT (operator strategy change, 2026-12-09): the daemon's automatic `standard_files` LICENSE template and this crate now ship MIT. Previously released versions remain under their original AGPL-3.0-only terms.
+
 ## [0.114.1] - 2026-12-09
 ## [0.114.0] - 2026-11-29
 

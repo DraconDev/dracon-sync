@@ -7,7 +7,7 @@ edition = "2021"
 # real floor, verified by building the whole workspace (--all-targets)
 # on 1.89.0; 1.88.0 fails on notify-rust 4.18 (requires 1.89.0).
 rust-version = "1.89"
-license = "AGPL-3.0-only"
+license = "MIT"
 description = "Invisible git sync daemon for deterministic AI-assisted development"
 readme = "README.md"
 repository = "https://github.com/DraconDev/dracon-sync-background-auto-commit-multi-remote"
