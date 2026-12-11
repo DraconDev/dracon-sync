@@ -244,6 +244,8 @@ pub(crate) struct Snapshot {
     pub memory_admission_held: Option<bool>,
     pub repos: BTreeMap<PathBuf, RepoEvidence>,
 }
+pub(crate) const FRESH_SECS: u64 = 30;
+
 impl Snapshot {
     pub(super) fn empty(mode: &str) -> Self {
         Self {
@@ -258,7 +260,7 @@ impl Snapshot {
     pub(crate) fn is_fresh(&self, now: u64) -> bool {
         self.version == 1
             && self.written_at <= now
-            && now - self.written_at <= 30
+            && now - self.written_at <= FRESH_SECS
             && matches!(
                 self.mode.as_str(),
                 "running" | "paused" | "discovering" | "stopped"

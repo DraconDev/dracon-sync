@@ -25,6 +25,12 @@ pub(super) struct Snapshot {
     pub pause_requested: bool,
 }
 
+impl Snapshot {
+    pub fn scheduler_current(&self, now: u64) -> bool {
+        self.scheduler_at.is_some_and(|at| now.checked_sub(at).is_some_and(|age| age <= scheduler_evidence::FRESH_SECS))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Fleet {
     pub mode: String,
@@ -86,6 +92,16 @@ pub(super) struct GitObservation {
     pub tip: Option<String>,
     pub committed_at: u64,
     pub subject: String,
+}
+
+impl GitObservation {
+    pub fn is_aligned(&self) -> bool {
+        self.delta == Some((0, 0)) && self.modified == 0 && self.staged == 0 && self.untracked == 0
+    }
+
+    pub fn has_local_work(&self) -> bool {
+        self.modified > 0 || self.staged > 0 || self.untracked > 0 || self.delta.is_some_and(|delta| delta != (0, 0))
+    }
 }
 
 pub(super) fn name(path: &Path) -> &str {
@@ -368,8 +384,8 @@ fn activity(
     let Some(g) = git else {
         return (Unknown, "inspection incomplete", None);
     };
-    if g.modified + g.staged + g.untracked == 0 && g.delta == Some((0, 0)) {
-        return (Clean, "up to date", None);
+    if g.is_aligned() {
+        return (Clean, "aligned with local upstream ref", None);
     }
     if mode == "paused" {
         return (Paused, "daemon paused", None);

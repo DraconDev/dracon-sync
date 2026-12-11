@@ -39,6 +39,18 @@ pub(crate) struct Options {
 
 const POLL: Duration = Duration::from_millis(120);
 const REFRESH: Duration = Duration::from_secs(4);
+const ROW_BUDGET: Duration = Duration::from_secs(24);
+const SPOOL_BUDGET: Duration = Duration::from_secs(20);
+const SPOOL_REFRESH: Duration = Duration::from_secs(60);
+
+type Observer<T> = Option<model::Job<T>>;
+
+async fn receive<T>(job: &mut Observer<T>) -> Option<Result<T>> {
+    match job {
+        Some(job) => (&mut job.result).await.ok(),
+        None => std::future::pending().await,
+    }
+}
 
 struct Screen;
 impl Screen {
@@ -72,6 +84,8 @@ struct App {
     last_error: Option<String>,
     refreshing: bool,
     refresh_requested: bool,
+    spool: Option<((usize, u64), Instant)>,
+    spool_error: bool,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -113,10 +127,7 @@ mod safety_tests {
 }
 
 impl App {
-    fn apply(&mut self, mut next: Snapshot) {
-        if next.fleet.spool.is_none() {
-            next.fleet.spool = self.view.fleet.spool;
-        }
+    fn apply(&mut self, next: Snapshot) {
         let old = self
             .view
             .rows
@@ -189,18 +200,6 @@ impl App {
             });
         self.select(index);
         self.last_error = None;
-    }
-
-    fn invalidate_observation(&mut self) {
-        self.view.fleet.mode = "unobserved".into();
-        self.view.fleet.memory = None;
-        self.view.fleet.publishers = None;
-        self.view.fleet.stuck = 0;
-        for row in &mut self.view.rows {
-            row.state = State::Unknown;
-            row.phase = "stale evidence";
-            row.age = None;
-        }
     }
 
     fn select(&mut self, index: Option<usize>) {
@@ -280,23 +279,36 @@ pub(crate) async fn run(opts: Options) -> Result<()> {
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
     };
-    let _screen = Screen::enter()?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    tokio::select! {
-        result = event_loop(&mut terminal, &opts) => result,
-        _ = shutdown => Ok(()),
-    }
+    let mut observation = None;
+    let mut inventory = None;
+    let result = {
+        let _screen = Screen::enter()?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+        tokio::select! {
+            result = event_loop(&mut terminal, &opts, &mut observation, &mut inventory) => result,
+            _ = shutdown => Ok(()),
+        }
+    };
+    // Restore the terminal before giving the workers a bounded cancellation grace.
+    tokio::join!(stop(&mut observation), stop(&mut inventory));
+    result
+}
+
+async fn stop<T: Send + 'static>(job: &mut Observer<T>) {
+    if let Some(job) = job { job.stop().await; }
 }
 
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     opts: &Options,
+    observation: &mut Observer<Snapshot>,
+    inventory: &mut Observer<(usize, u64)>,
 ) -> Result<()> {
     let mut app = App::default();
     let mut poll = tokio::time::interval(POLL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut next = Instant::now();
-    let mut observation = None;
+    let mut next_spool = next;
     loop {
         if observation.is_none() && (app.refresh_requested || Instant::now() >= next) {
             app.refresh_requested = false;
@@ -305,31 +317,39 @@ async fn event_loop(
             // single-purpose thread. Keeping this job until completion
             // prevents refresh storms from creating overlapping walks, while
             // the terminal loop remains available for input and quit.
-            observation = Some(model::Job::start(model::collect(opts.clone()))?);
+            let opts = opts.clone();
+            *observation = Some(model::Job::start(move || model::collect(opts))?);
+        }
+        if inventory.is_none() && Instant::now() >= next_spool {
+            let opts = opts.clone();
+            *inventory = Some(model::Job::start(move || model::inventory(opts))?);
+        }
+        if observation.as_mut().is_some_and(|job| job.expire(ROW_BUDGET)) {
+            app.last_error = Some("repository observation timed out".into());
+        }
+        if inventory.as_mut().is_some_and(|job| job.expire(SPOOL_BUDGET)) {
+            app.spool_error = true;
         }
         terminal.draw(|frame| draw(frame, &mut app, opts.full_path))?;
         tokio::select! {
-            result = async {
-                match observation.as_mut() {
-                    Some(task) => task.result.await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                observation = None;
+            result = receive(observation) => {
+                let late = observation.take().is_some_and(|job| job.started.elapsed() >= ROW_BUDGET);
                 app.refreshing = false;
                 next = Instant::now() + REFRESH;
                 match result {
-                    Ok(Ok(snapshot)) => app.apply(snapshot),
-                    Ok(Err(error)) => {
-                        app.invalidate_observation();
-                        app.last_error = Some(safe_text(&error.to_string()));
-                        next += REFRESH;
-                    }
-                    Err(_) => {
-                        app.invalidate_observation();
-                        app.last_error = Some("observer worker exited before returning a sample".into());
-                        next += REFRESH;
-                    }
+                    Some(Ok(snapshot)) if !late => app.apply(snapshot),
+                    Some(Err(error)) if !late => app.last_error = Some(safe_text(&error.to_string())),
+                    _ => app.last_error = Some(if late { "repository observation timed out" } else { "observer exited without a sample" }.into()),
+                }
+            }
+            result = receive(inventory) => {
+                let late = inventory.take().is_some_and(|job| job.started.elapsed() >= SPOOL_BUDGET);
+                next_spool = Instant::now() + SPOOL_REFRESH;
+                if let Some(Ok(value)) = result.filter(|_| !late) {
+                    app.spool = Some((value, Instant::now()));
+                    app.spool_error = false;
+                } else {
+                    app.spool_error = true;
                 }
             }
             _ = poll.tick() => {
