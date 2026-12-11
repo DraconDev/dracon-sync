@@ -54,7 +54,7 @@ unicode-width = "0.2"
 unicode-segmentation = "1"
 terminal_size = "0.4"
 crossterm = "0.29"
-ratatui = "0.30"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
 
 [dev-dependencies]
 proptest = "1"
