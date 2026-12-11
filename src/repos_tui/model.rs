@@ -21,13 +21,14 @@ pub(super) struct Snapshot {
     pub rows: Vec<Row>,
     pub fleet: Fleet,
     pub sampled: u64,
+    pub scheduler_at: Option<u64>,
+    pub pause_requested: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Fleet {
     pub mode: String,
     pub memory: Option<bool>,
-    pub spool: Option<(usize, u64)>,
     pub publishers: Option<(usize, usize)>,
     pub stuck: usize,
     pub inspected: usize,
@@ -337,7 +338,7 @@ fn activity(
                 return (
                     Queued,
                     "dispatch admission",
-                    ev.admitted_secs.or(ev.dirty_secs),
+                    ev.admitted_secs,
                 )
             }
             Some(Phase::Retrying) => return (Retrying, "retry backoff", None),
@@ -366,59 +367,74 @@ fn activity(
     (Pending, "awaiting observation", None)
 }
 
-pub(super) fn spawn(
-    opts: Options,
-    measure_spools: bool,
-) -> Result<oneshot::Receiver<Result<Snapshot>>> {
-    let (sender, receiver) = oneshot::channel();
-    thread::Builder::new()
-        .name("dracon-sync-repos-observer".into())
-        .spawn(move || {
-            let result = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime.block_on(collect(&opts, measure_spools)),
-                Err(error) => Err(error.into()),
-            };
-            let _ = sender.send(result);
-        })
-        .context("start repository observer")?;
-    Ok(receiver)
+pub(super) struct Job<T> {
+    cancel: Option<oneshot::Sender<()>>,
+    pub result: oneshot::Receiver<Result<T>>,
 }
 
-pub(super) async fn collect(opts: &Options, measure_spools: bool) -> Result<Snapshot> {
+impl<T: Send + 'static> Job<T> {
+    pub fn start<F>(work: F) -> Result<Self>
+    where
+        F: std::future::Future<Output = Result<T>> + Send + 'static,
+    {
+        let (sender, result) = oneshot::channel();
+        let (cancel, mut cancelled) = oneshot::channel();
+        thread::Builder::new()
+            .name("dracon-sync-repos-observer".into())
+            .spawn(move || {
+                let result = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(runtime) => runtime.block_on(async {
+                        tokio::select! { biased;
+                            _ = &mut cancelled => None,
+                            value = work => Some(value),
+                        }
+                    }),
+                    Err(error) => Some(Err(error.into())),
+                };
+                if let Some(result) = result {
+                    let _ = sender.send(result);
+                }
+            })
+            .context("start repository observer")?;
+        Ok(Self { cancel: Some(cancel), result })
+    }
+
+    pub async fn stop(&mut self) {
+        // Dropping the sender cancels owned Git futures. A stalled filesystem
+        // is not joinable; restore the terminal first and bound this grace.
+        self.cancel.take();
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), &mut self.result).await;
+    }
+}
+
+fn discover(opts: &Options) -> Result<(Vec<PathBuf>, u64)> {
     let policy = crate::policy::SyncPolicy::load(&opts.policy)?;
     let roots = policy.watch_root_paths();
     let excludes = crate::exclude::excluded_dir_names_set(&policy);
     let spool_floor = policy.epoch_spool_max_age_secs;
-    let repos = tokio::task::spawn_blocking(move || {
-        crate::git::discover_git_repos(
-            &roots,
-            &excludes,
-            &policy.exclude_repos,
-            Some(&policy.system_repo),
-        )
-    })
-    .await?;
+    let repos = crate::git::discover_git_repos(&roots, &excludes, &policy.exclude_repos, Some(&policy.system_repo));
+    Ok((repos, spool_floor))
+}
+
+pub(super) async fn inventory(opts: Options) -> Result<(usize, u64)> {
+    let (repos, floor) = discover(&opts)?;
+    let mut total = (0usize, 0u64);
+    let mut seen = std::collections::HashSet::new();
+    for repo in repos {
+        let gitdir = crate::git::path_gitdir(&repo).context("cannot resolve spool directory")?;
+        if seen.insert(gitdir.clone()) {
+            let (dirs, bytes) = crate::git::monitor_spool_inventory(&gitdir, floor)?;
+            total.0 = total.0.saturating_add(dirs);
+            total.1 = total.1.saturating_add(bytes);
+        }
+        tokio::task::yield_now().await;
+    }
+    Ok(total)
+}
+
+pub(super) async fn collect(opts: Options) -> Result<Snapshot> {
+    let (repos, _) = discover(&opts)?;
     let total = repos.len();
-    let spools = async {
-        if !measure_spools {
-            return None;
-        }
-        let mut stream = futures::stream::iter(
-            repos
-                .iter()
-                .map(|p| crate::git::sweep_epoch_spools(p, spool_floor, false)),
-        )
-        .buffer_unordered(2);
-        let mut sum = (0usize, 0u64);
-        while let Some((dirs, bytes)) = stream.next().await {
-            sum.0 = sum.0.saturating_add(dirs);
-            sum.1 = sum.1.saturating_add(bytes);
-        }
-        Some(sum)
-    };
     let rows = async {
         let selected: Vec<_> = repos
             .iter()
@@ -445,33 +461,31 @@ pub(super) async fn collect(opts: &Options, measure_spools: bool) -> Result<Snap
             futures::stream::iter(
                 selected
                     .into_iter()
-                    .map(|path| async move { (path.clone(), inspect(path).await) }),
+                    .map(|path| async move {
+                        let result = tokio::time::timeout(std::time::Duration::from_secs(12), inspect(path))
+                            .await.unwrap_or_else(|_| Err(anyhow::anyhow!("repository observation timed out")));
+                        (path.clone(), result)
+                    }),
             )
             .buffer_unordered(4)
             .collect::<Vec<_>>()
             .await,
         )
     };
-    let (rows, spool) = tokio::join!(rows, spools);
+    let rows = rows.await?;
+    let pause_requested = crate::policy::freeze_state_readonly(&opts.policy).is_some();
     let now = crate::policy::timestamp_secs();
     let scheduler = scheduler_evidence::load().filter(|s| s.is_fresh(now));
-    let mode = if crate::policy::freeze_state_readonly(&opts.policy).is_some() {
-        "paused".to_owned()
-    } else {
-        scheduler
-            .as_ref()
-            .map(|s| s.mode.clone())
-            .unwrap_or_else(|| "unobserved".into())
-    };
+    let mode = scheduler.as_ref().map(|s| s.mode.clone()).unwrap_or_else(|| "unobserved".into());
     let stuck = daemon::load_stuck_push_repos();
     let mut fleet = Fleet {
         mode,
-        spool,
         stuck: stuck.len(),
         inspected: total,
         ..Default::default()
     };
-    if let Some(s) = &scheduler {
+    let running = scheduler.as_ref().filter(|s| s.mode == "running");
+    if let Some(s) = running {
         fleet.memory = s.memory_admission_held;
         let count = |phase| {
             s.repos
@@ -482,7 +496,7 @@ pub(super) async fn collect(opts: &Options, measure_spools: bool) -> Result<Snap
         fleet.publishers = Some((count(Phase::Pushing), count(Phase::Queued)));
     }
     let mut result = Vec::new();
-    for (path, observation) in rows? {
+    for (path, observation) in rows {
         let (git, warning) = match observation {
             Ok(g) => (Some(g), None),
             Err(error) => {
@@ -526,13 +540,8 @@ pub(super) async fn collect(opts: &Options, measure_spools: bool) -> Result<Snap
                     .flatten()
                     .map(|d| d.summary())
             });
-        let ev = scheduler.as_ref().and_then(|s| s.repos.get(&path));
+        let ev = running.and_then(|s| s.repos.get(&path));
         let (state, phase, age) = activity(git.as_ref(), ev, &fleet.mode, blocker.is_some());
-        if (opts.only_concern && concern.is_none())
-            || (opts.only_warn && (concern.is_some() || warning.is_none()))
-        {
-            continue;
-        }
         result.push(Row {
             path,
             git,
@@ -576,5 +585,7 @@ pub(super) async fn collect(opts: &Options, measure_spools: bool) -> Result<Snap
         rows: result,
         fleet,
         sampled: now,
+        scheduler_at: scheduler.map(|s| s.written_at),
+        pause_requested,
     })
 }
