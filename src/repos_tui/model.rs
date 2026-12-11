@@ -128,7 +128,19 @@ async fn count_paths(repo: &Path, args: &[&str]) -> Result<usize> {
     Ok(output.stdout.iter().filter(|&&b| b == 0).count())
 }
 
+async fn verify_checkout(repo: &Path) -> Result<()> {
+    let output = git(repo, &["rev-parse", "--show-toplevel"]).await?;
+    ensure!(output.status.success(), "cannot resolve checkout root");
+    let resolved = std::str::from_utf8(&output.stdout)?.trim_end();
+    ensure!(
+        Path::new(resolved).canonicalize()? == repo.canonicalize()?,
+        "Git resolved a different checkout"
+    );
+    Ok(())
+}
+
 async fn inspect(repo: &Path) -> Result<GitObservation> {
+    verify_checkout(repo).await?;
     // diff-files without patches/rename detection relies on the index stat
     // cache. It deliberately does not refresh the index or run clean filters.
     // This may overcount stat-only churn, so the UI labels it accordingly.
