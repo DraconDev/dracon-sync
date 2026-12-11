@@ -138,7 +138,8 @@ the resolved path and scope.
 
 | Command | Use it to |
 | --- | --- |
-| `dracon-sync repos` | See each repository's sync state, changes, upstream difference, and latest push result. |
+| `dracon-sync repos` | Open the live, read-only repository monitor in a terminal. Press `?` for the legend. |
+| `dracon-sync repos --table` | Print the one-shot repository table for pipes and redirects. |
 | `dracon-sync repos --summary` | Scan the fleet for work or issues. |
 | `dracon-sync repos <name>` | Inspect one repository's current evidence and hints. |
 | `dracon-sync repos --legend` | Look up a column or symbol. |
