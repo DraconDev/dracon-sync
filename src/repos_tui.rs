@@ -34,6 +34,12 @@ struct Payload {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+impl Payload {
+    fn empty() -> Self {
+        Self { repos: 0, ok: 0, active: 0, warn: 0, concern: 0, pending: 0, failures: 0, rows: Vec::new() }
+    }
+}
+
 struct Row {
     repo: String,
     state_flags: Vec<String>,
@@ -97,9 +103,8 @@ pub(crate) async fn run(
     if let Some(filter) = filter {
         args.extend(["--filter".to_owned(), filter.to_owned()]);
     }
-    let payload = fetch(&args).await?;
     let mut app = App {
-        payload,
+        payload: Payload::empty(),
         selected: 0,
         help: false,
         full_detail: false,
@@ -129,24 +134,15 @@ async fn event_loop(
     app: &mut App,
 ) -> Result<()> {
     let mut refresh = tokio::time::interval(Duration::from_secs(2));
-    refresh.tick().await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut in_flight = false;
+    start_refresh(app, &tx, &mut in_flight);
     loop {
         terminal.draw(|frame| draw(frame, app))?;
-        if app.force_refresh {
-            app.force_refresh = false;
-            match fetch(&app.args).await {
-                Ok(payload) => {
-                    app.payload = payload;
-                    app.last_error = None;
-                    app.last_refresh = Instant::now();
-                    app.record_changes();
-                }
-                Err(error) => app.last_error = Some(format!("refresh failed: {error:#}")),
-            }
-        }
         tokio::select! {
-            _ = refresh.tick() => {
-                match fetch(&app.args).await {
+            Some(result) = rx.recv() => {
+                in_flight = false;
+                match result {
                     Ok(payload) => {
                         app.payload = payload;
                         app.last_error = None;
@@ -156,7 +152,14 @@ async fn event_loop(
                     Err(error) => app.last_error = Some(format!("refresh failed: {error:#}")),
                 }
             }
+            _ = refresh.tick() => {
+                if !in_flight { start_refresh(app, &tx, &mut in_flight); }
+            }
             _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                if app.force_refresh && !in_flight {
+                    app.force_refresh = false;
+                    start_refresh(app, &tx, &mut in_flight);
+                }
                 while event::poll(Duration::from_millis(0))? {
                     if let Event::Key(key) = event::read()? {
                         if key.kind == KeyEventKind::Press && handle_key(app, key) {
@@ -169,14 +172,31 @@ async fn event_loop(
     }
 }
 
+fn start_refresh(
+    app: &App,
+    tx: &tokio::sync::mpsc::UnboundedSender<Result<Payload>>,
+    in_flight: &mut bool,
+) {
+    let args = app.args.clone();
+    let tx = tx.clone();
+    *in_flight = true;
+    tokio::spawn(async move {
+        let result = fetch(&args).await;
+        let _ = tx.send(result);
+    });
+}
+
 async fn fetch(args: &[String]) -> Result<Payload> {
     let exe = std::env::current_exe().context("resolve dracon-sync executable")?;
-    let output = tokio::process::Command::new(exe)
+    let mut child = tokio::process::Command::new(exe)
         .args(args)
         .stdin(Stdio::null())
-        .output()
-        .await
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("run JSON repository report")?;
+    child.kill_on_drop(true);
+    let output = child.wait_with_output().await.context("wait for JSON repository report")?;
     anyhow::ensure!(output.status.success(), "JSON report exited with {}: {}", output.status, String::from_utf8_lossy(&output.stderr).trim());
     serde_json::from_slice(&output.stdout).context("parse JSON repository report")
 }
