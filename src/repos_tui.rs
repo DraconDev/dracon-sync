@@ -106,6 +106,9 @@ enum Panel {
     Help,
 }
 
+// Retained for transition regression tests; the full-width table layout does
+// not spend screen space on a separate event panel.
+#[allow(dead_code)]
 struct ObservedEvent {
     stamp: u64,
     kind: &'static str,
@@ -689,7 +692,7 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
                 .block(block)
                 .style(screen_style())
                 .column_spacing(1)
-                .highlight_style(
+                .row_highlight_style(
                     Style::default()
                         .fg(Color::Black)
                         .bg(Color::White)
