@@ -59,7 +59,7 @@ fn observation_tracks_stable_path_and_distinguishes_transition_from_failure() {
         app.selected.as_deref(),
         Some(std::path::Path::new("/b/repo"))
     );
-    assert_eq!(app.list.selected(), Some(0));
+    assert_eq!(app.table.selected(), Some(0));
     assert_eq!(app.events.len(), 1);
     assert_eq!(app.events[0].kind, "QUEUED");
 
