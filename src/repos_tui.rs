@@ -644,10 +644,13 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
                 Cell::from(repository).style(repository_style),
             ];
             if show_branch {
-                let branch = row
-                    .git
-                    .as_ref()
-                    .map_or("—", |g| if g.branch.is_empty() { "—" } else { &g.branch });
+                let branch = row.git.as_ref().map_or("—", |g| {
+                    if g.branch.is_empty() {
+                        "—"
+                    } else {
+                        &g.branch
+                    }
+                });
                 cells.push(Cell::from(safe_text(branch)).style(colored_style(Color::Cyan)));
             }
             if show_changes {
@@ -735,11 +738,7 @@ fn draw_legend(frame: &mut Frame<'_>, area: Rect) {
         .wrap(Wrap { trim: true });
     if area.height >= 3 {
         frame.render_widget(
-            paragraph.block(
-                Block::bordered()
-                    .title(" Legend ")
-                    .style(screen_style()),
-            ),
+            paragraph.block(Block::bordered().title(" Legend ").style(screen_style())),
             area,
         );
     } else {

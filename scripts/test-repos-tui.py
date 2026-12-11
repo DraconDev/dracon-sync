@@ -58,6 +58,7 @@ def terminal(command, env, exercise):
         drain()
         assert termios.tcgetattr(slave) == before, "terminal attributes were not restored"
         assert b"\x1b[?1049h" in raw and b"\x1b[?1049l" in raw and b"\x1b[?25h" in raw
+        assert any(seq in raw for seq in (b"\x1b[40m", b"\x1b[48;5;0m")), "monitor did not paint a black background"
     finally:
         if child is not None and child.poll() is None:
             child.kill()
@@ -71,6 +72,9 @@ def main_smoke(child, key, wait_text, resize, raw):
     wait_text(b"fixture-repository")
     wait_text(b"agedspools")
     wait_text(b"QUEUED")
+    wait_text(b"Repository")
+    wait_text(b"Legend")
+    wait_text(b"CLEANaligned")
     offset = len(raw)
     key(b"\r")
     wait_text(b"Worktreecandidates", offset)
@@ -80,6 +84,7 @@ def main_smoke(child, key, wait_text, resize, raw):
     offset = len(raw)
     resize(38, 118)
     wait_text(b"Read-onlymonitor", offset)
+    wait_text(b"Legend", offset)
     key(b"q")
 
 
@@ -158,7 +163,7 @@ def run(binary):
         assert b"fixture-repository" in table and b"\x1b[?1049h" not in table
         report = json.loads(subprocess.check_output([*command, "--json"], env=env, timeout=30))
         assert report["rows"] and all("repo" in row and "health" in row for row in report["rows"])
-        print("PASS: PTY default, detail, refresh, help, resize, quit, SIGTERM, restoration, read-only fixture, non-TTY guidance, table, JSON")
+        print("PASS: PTY full-width black table, legend, detail, refresh, help, resize, quit, SIGTERM, restoration, read-only fixture, non-TTY guidance, table, JSON")
 
 
 if __name__ == "__main__":
