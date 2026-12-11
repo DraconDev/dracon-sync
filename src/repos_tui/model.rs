@@ -309,14 +309,14 @@ fn capture_index(path: &Path) -> Result<tempfile::TempDir> {
     Ok(scratch)
 }
 
-async fn inspect(repo: &Path) -> Result<GitObservation> {
+async fn inspect(repo: &Path, policy: &crate::policy::SyncPolicy) -> Result<GitObservation> {
     let source_index = checkout_index(repo).await?;
     let scratch = capture_index(&source_index)?;
     let index = scratch.path().join("index");
     // diff-files without patches/rename detection relies on the index stat
     // cache. It deliberately does not refresh the index or run clean filters.
     // This may overcount stat-only churn, so the UI labels it accordingly.
-    let modified = count_paths(
+    let modified_paths = list_paths(
         repo,
         &index,
         &[
@@ -331,7 +331,7 @@ async fn inspect(repo: &Path) -> Result<GitObservation> {
         ],
     )
     .await?;
-    let staged = count_paths(
+    let staged_paths = list_paths(
         repo,
         &index,
         &[
@@ -347,12 +347,74 @@ async fn inspect(repo: &Path) -> Result<GitObservation> {
         ],
     )
     .await?;
-    let untracked = count_paths(
+    let untracked_paths = list_paths(
         repo,
         &index,
         &["ls-files", "--others", "--exclude-standard", "-z"],
     )
     .await?;
+
+    // Match the one-shot report's split: committable counts exclude
+    // policy-excluded paths (and oversized worktree edits), while the
+    // excluded paths are reported in their own column. Untracked follows
+    // the report too: raw entries minus nested-repository entries.
+    let repo_override = crate::policy::load_repo_override(repo);
+    let auto_excludes = crate::policy::effective_auto_commit_excludes(policy, &repo_override);
+    let mut excluded_paths = std::collections::HashSet::new();
+    let mut modified = 0usize;
+    for rel in &modified_paths {
+        let full = repo.join(rel);
+        if crate::exclude::matches_untracked_exclude(repo, &full, &auto_excludes) {
+            excluded_paths.insert(rel.to_string_lossy().into_owned());
+            continue;
+        }
+        let oversized = std::fs::metadata(&full).is_ok_and(|meta| {
+            meta.is_file()
+                && crate::exclude::exceeds_worktree_stage_limit(
+                    repo,
+                    &full,
+                    meta.len(),
+                    policy.max_stage_file_bytes,
+                )
+        });
+        if oversized {
+            excluded_paths.insert(rel.to_string_lossy().into_owned());
+        } else {
+            modified += 1;
+        }
+    }
+    let mut staged = 0usize;
+    for rel in &staged_paths {
+        let full = repo.join(rel);
+        if crate::exclude::matches_untracked_exclude(repo, &full, &auto_excludes) {
+            excluded_paths.insert(rel.to_string_lossy().into_owned());
+        } else {
+            staged += 1;
+        }
+    }
+    for rel in &untracked_paths {
+        let full = repo.join(rel);
+        if crate::exclude::matches_untracked_exclude(repo, &full, &auto_excludes)
+            || crate::exclude::matches_untracked_exclude(
+                repo,
+                &full,
+                &policy.untracked_exclude_patterns,
+            )
+        {
+            excluded_paths.insert(rel.to_string_lossy().into_owned());
+        }
+    }
+    let untracked_entries: Vec<String> = untracked_paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let untracked = untracked_paths
+        .len()
+        .saturating_sub(crate::git::count_nested_repo_untracked_entries(
+            repo,
+            &untracked_entries,
+        ));
+    let excluded = excluded_paths.len();
     let branch = git(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
     ensure!(
         branch.status.success() || branch.status.code() == Some(1),
@@ -369,6 +431,12 @@ async fn inspect(repo: &Path) -> Result<GitObservation> {
         modified,
         staged,
         untracked,
+        excluded,
+        nested: repo.join(".git").is_file(),
+        private: crate::visibility::cached_repo_visibility_last_known(repo),
+        has_modules: source_index
+            .parent()
+            .is_some_and(|gitdir| gitdir.join("modules").is_dir()),
         ..Default::default()
     };
     let tip = git(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
@@ -384,7 +452,7 @@ async fn inspect(repo: &Path) -> Result<GitObservation> {
             "log",
             "-1",
             "--no-show-signature",
-            "--format=%ct%x00%s",
+            "--format=%ct%x00%aN%x00%s",
             tip,
             "--",
         ],
@@ -392,10 +460,12 @@ async fn inspect(repo: &Path) -> Result<GitObservation> {
     .await?;
     ensure!(commit.status.success(), "cannot read HEAD commit");
     let text = String::from_utf8_lossy(&commit.stdout);
-    let (stamp, subject) = text
-        .split_once('\0')
-        .context("malformed commit observation")?;
+    let mut commit_fields = text.splitn(3, '\0');
+    let stamp = commit_fields.next().context("malformed commit observation")?;
+    let author = commit_fields.next().context("malformed commit observation")?;
+    let subject = commit_fields.next().context("malformed commit observation")?;
     observed.committed_at = stamp.parse()?;
+    observed.author = author.trim().to_owned();
     observed.subject = subject.trim_end().to_owned();
     observed.tip = Some(tip.to_owned());
     let upstream = git(
