@@ -445,8 +445,9 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .last_error
         .as_ref()
         .map_or(freshness.clone(), |error| format!("{freshness} · {error}"));
+    let mode = if f.mode.is_empty() { "unobserved" } else { &f.mode };
     let text = vec![
-        Line::from(vec![Span::styled(" dracon-sync ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)), Span::raw(format!("· {} · {} watched / {} shown · {} clean · {} queued · {} review · {} incomplete", if f.mode.is_empty() { "unobserved" } else { &f.mode }, f.inspected, rows.len(), count(State::Clean), count(State::Queued), rows.iter().filter(|r| r.concern.is_some()).count(), f.incomplete))]),
+        Line::from(vec![Span::styled(" dracon-sync ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)), Span::raw(format!("· {} · {} watched / {} shown · {} clean · {} queued · {} review · {} incomplete", safe_text(mode), f.inspected, rows.len(), count(State::Clean), count(State::Queued), rows.iter().filter(|r| r.concern.is_some()).count(), f.incomplete))]),
         Line::from(format!(" memory {mem} | publication {publication} | aged spools {spool} | {} recorded push holds", f.stuck)),
         Line::from(format!(" {sample}{}", if app.refreshing { " · refreshing" } else { "" })),
     ];
