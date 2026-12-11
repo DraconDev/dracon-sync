@@ -17,7 +17,12 @@ use ratatui::{
     widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
     Frame, Terminal,
 };
-use std::{collections::{HashMap, VecDeque}, io::{self, IsTerminal}, path::PathBuf, time::{Duration, Instant}};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::{self, IsTerminal},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 pub(crate) struct Options {
     pub policy: PathBuf,
@@ -65,12 +70,27 @@ struct App {
 }
 
 #[derive(Default, PartialEq, Eq)]
-enum Panel { #[default] Monitor, Detail, Help }
+enum Panel {
+    #[default]
+    Monitor,
+    Detail,
+    Help,
+}
 
-struct ObservedEvent { stamp: u64, kind: &'static str, name: String, detail: String }
+struct ObservedEvent {
+    stamp: u64,
+    kind: &'static str,
+    name: String,
+    detail: String,
+}
 
 fn safe_text(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).take(500).collect()
+    s.chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(500)
+        .collect()
 }
 
 impl App {
@@ -80,11 +100,23 @@ impl App {
         } else {
             next.fleet.spool = self.view.fleet.spool;
         }
-        let old = self.view.rows.iter().map(|r| (&r.path, r)).collect::<HashMap<_, _>>();
+        let old = self
+            .view
+            .rows
+            .iter()
+            .map(|r| (&r.path, r))
+            .collect::<HashMap<_, _>>();
         for row in &next.rows {
-            let Some(before) = old.get(&row.path) else { continue };
+            let Some(before) = old.get(&row.path) else {
+                continue;
+            };
             let mut add = |kind, detail: String| {
-                self.events.push_front(ObservedEvent { stamp: next.sampled, kind, name: name(&row.path).to_owned(), detail });
+                self.events.push_front(ObservedEvent {
+                    stamp: next.sampled,
+                    kind,
+                    name: name(&row.path).to_owned(),
+                    detail,
+                });
                 self.events.truncate(64);
             };
             if let (Some(a), Some(b)) = (&before.git, &row.git) {
@@ -92,46 +124,109 @@ impl App {
                     add("COMMIT", format!("HEAD advanced/changed: {}", b.subject));
                 }
             }
-            if let Some(push) = row.push.as_ref().filter(|p| before.push.as_ref() != Some(*p)) {
-                add(if push.succeeded { "PUBLISHED" } else { "PUSH FAILED" }, "daemon recorded a push attempt".into());
+            if let Some(push) = row
+                .push
+                .as_ref()
+                .filter(|p| before.push.as_ref() != Some(*p))
+            {
+                add(
+                    if push.succeeded {
+                        "PUBLISHED"
+                    } else {
+                        "PUSH FAILED"
+                    },
+                    "daemon recorded a push attempt".into(),
+                );
             }
-            if (before.concern.is_some() || matches!(before.state, State::Queued | State::Retrying | State::Pending | State::Publishing))
-                && row.concern.is_none() && row.git.is_some() && row.state == State::Clean {
+            if (before.concern.is_some()
+                || matches!(
+                    before.state,
+                    State::Queued | State::Retrying | State::Pending | State::Publishing
+                ))
+                && row.concern.is_none()
+                && row.git.is_some()
+                && row.state == State::Clean
+            {
                 add("RESOLVED", "checkout is now up to date".into());
             } else if row.concern.is_some() && row.concern != before.concern {
                 add("REVIEW", "new current concern; see details".into());
             }
-            if row.state != before.state && matches!(row.state, State::Queued | State::Retrying | State::Blocked) {
+            if row.state != before.state
+                && matches!(row.state, State::Queued | State::Retrying | State::Blocked)
+            {
                 add(row.state.label(), row.phase.into());
             }
         }
         self.view = next;
-        let index = self.selected.as_ref().and_then(|p| self.view.rows.iter().position(|r| &r.path == p))
-            .or_else(|| (!self.view.rows.is_empty()).then_some(self.list.selected().unwrap_or(0).min(self.view.rows.len().saturating_sub(1))));
+        let index = self
+            .selected
+            .as_ref()
+            .and_then(|p| self.view.rows.iter().position(|r| &r.path == p))
+            .or_else(|| {
+                (!self.view.rows.is_empty()).then_some(
+                    self.list
+                        .selected()
+                        .unwrap_or(0)
+                        .min(self.view.rows.len().saturating_sub(1)),
+                )
+            });
         self.select(index);
         self.last_error = None;
     }
 
     fn select(&mut self, index: Option<usize>) {
         self.list.select(index);
-        let path = index.and_then(|i| self.view.rows.get(i)).map(|row| row.path.clone());
-        if self.selected != path { self.scroll = 0; }
+        let path = index
+            .and_then(|i| self.view.rows.get(i))
+            .map(|row| row.path.clone());
+        if self.selected != path {
+            self.scroll = 0;
+        }
         self.selected = path;
     }
 
     fn key(&mut self, key: KeyEvent) -> bool {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'z')) { return true; }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'z'))
+        {
+            return true;
+        }
         match key.code {
             KeyCode::Char('q') => return true,
             KeyCode::Esc if self.panel == Panel::Monitor => return true,
-            KeyCode::Esc => { self.panel = Panel::Monitor; self.scroll = 0; }
-            KeyCode::Char('h' | '?') => { self.panel = if self.panel == Panel::Help { Panel::Monitor } else { Panel::Help }; self.scroll = 0; }
-            KeyCode::Enter | KeyCode::Char('d') => { self.panel = if self.panel == Panel::Detail { Panel::Monitor } else { Panel::Detail }; self.scroll = 0; }
+            KeyCode::Esc => {
+                self.panel = Panel::Monitor;
+                self.scroll = 0;
+            }
+            KeyCode::Char('h' | '?') => {
+                self.panel = if self.panel == Panel::Help {
+                    Panel::Monitor
+                } else {
+                    Panel::Help
+                };
+                self.scroll = 0;
+            }
+            KeyCode::Enter | KeyCode::Char('d') => {
+                self.panel = if self.panel == Panel::Detail {
+                    Panel::Monitor
+                } else {
+                    Panel::Detail
+                };
+                self.scroll = 0;
+            }
             KeyCode::Char('r') => self.refresh_requested = true,
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(5),
-            KeyCode::PageDown if self.panel != Panel::Monitor => self.scroll = self.scroll.saturating_add(5).min(80),
-            KeyCode::Up | KeyCode::Char('k') if self.panel == Panel::Monitor => self.select(self.list.selected().map(|i| i.saturating_sub(1))),
-            KeyCode::Down | KeyCode::Char('j') if self.panel == Panel::Monitor => self.select(self.list.selected().map(|i| (i + 1).min(self.view.rows.len().saturating_sub(1)))),
+            KeyCode::PageDown if self.panel != Panel::Monitor => {
+                self.scroll = self.scroll.saturating_add(5).min(80)
+            }
+            KeyCode::Up | KeyCode::Char('k') if self.panel == Panel::Monitor => {
+                self.select(self.list.selected().map(|i| i.saturating_sub(1)))
+            }
+            KeyCode::Down | KeyCode::Char('j') if self.panel == Panel::Monitor => self.select(
+                self.list
+                    .selected()
+                    .map(|i| (i + 1).min(self.view.rows.len().saturating_sub(1))),
+            ),
             _ => {}
         }
         false
@@ -148,10 +243,14 @@ pub(crate) async fn run(opts: Options) -> Result<()> {
         let mut int = signal(SignalKind::interrupt())?;
         let mut hup = signal(SignalKind::hangup())?;
         let mut suspend = signal(SignalKind::from_raw(libc::SIGTSTP))?;
-        async move { tokio::select! { _ = term.recv() => {}, _ = int.recv() => {}, _ = hup.recv() => {}, _ = suspend.recv() => {} } }
+        async move {
+            tokio::select! { _ = term.recv() => {}, _ = int.recv() => {}, _ = hup.recv() => {}, _ = suspend.recv() => {} }
+        }
     };
     #[cfg(not(unix))]
-    let shutdown = async { let _ = tokio::signal::ctrl_c().await; };
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
     let _screen = Screen::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     tokio::select! {
@@ -160,7 +259,10 @@ pub(crate) async fn run(opts: Options) -> Result<()> {
     }
 }
 
-async fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, opts: &Options) -> Result<()> {
+async fn event_loop(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    opts: &Options,
+) -> Result<()> {
     let mut app = App::default();
     let mut poll = tokio::time::interval(POLL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -170,8 +272,13 @@ async fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, opts:
         if observation.is_none() && (app.refresh_requested || Instant::now() >= next) {
             app.refresh_requested = false;
             app.refreshing = true;
-            let spools = app.spool_sample.is_none_or(|when| when.elapsed() >= SPOOL_REFRESH);
-            observation = Some(Box::pin(tokio::time::timeout(DEADLINE, model::collect(opts, spools))));
+            let spools = app
+                .spool_sample
+                .is_none_or(|when| when.elapsed() >= SPOOL_REFRESH);
+            observation = Some(Box::pin(tokio::time::timeout(
+                DEADLINE,
+                model::collect(opts, spools),
+            )));
         }
         terminal.draw(|frame| draw(frame, &mut app, opts.full_path))?;
         tokio::select! {
@@ -205,14 +312,32 @@ async fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, opts:
 
 fn draw(frame: &mut Frame<'_>, app: &mut App, full_path: bool) {
     let area = frame.area();
-    let [head, body, events, foot] = Layout::vertical([Constraint::Length(if area.width < 85 { 7 } else { 5 }), Constraint::Min(1), Constraint::Length(if app.panel == Panel::Monitor && area.height >= 19 { 5 } else { 0 }), Constraint::Length(1)]).areas(area);
+    let [head, body, events, foot] = Layout::vertical([
+        Constraint::Length(if area.width < 85 { 7 } else { 5 }),
+        Constraint::Min(1),
+        Constraint::Length(if app.panel == Panel::Monitor && area.height >= 19 {
+            5
+        } else {
+            0
+        }),
+        Constraint::Length(1),
+    ])
+    .areas(area);
     draw_header(frame, app, head);
     if app.panel == Panel::Help {
-        frame.render_widget(Paragraph::new(HELP).block(Block::bordered().title(" Help / legend ")).wrap(Wrap { trim: true }).scroll((app.scroll, 0)), body);
+        frame.render_widget(
+            Paragraph::new(HELP)
+                .block(Block::bordered().title(" Help / legend "))
+                .wrap(Wrap { trim: true })
+                .scroll((app.scroll, 0)),
+            body,
+        );
     } else if app.panel == Panel::Detail {
         draw_detail(frame, app, body);
     } else if body.width >= 98 {
-        let [left, right] = Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(body);
+        let [left, right] =
+            Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)])
+                .areas(body);
         draw_list(frame, app, left, full_path);
         draw_detail(frame, app, right);
     } else {
@@ -220,44 +345,107 @@ fn draw(frame: &mut Frame<'_>, app: &mut App, full_path: bool) {
     }
     if events.height > 0 {
         let now = crate::policy::timestamp_secs();
-        let lines = if app.events.is_empty() { vec![Line::from("No changes observed since the monitor opened")] } else {
-            app.events.iter().take(events.height.saturating_sub(2) as usize).map(|e| Line::from(format!("{} ago · {} · {} · {}", age(now.saturating_sub(e.stamp)), e.kind, safe_text(&e.name), safe_text(&e.detail)))).collect()
+        let lines = if app.events.is_empty() {
+            vec![Line::from("No changes observed since the monitor opened")]
+        } else {
+            app.events
+                .iter()
+                .take(events.height.saturating_sub(2) as usize)
+                .map(|e| {
+                    Line::from(format!(
+                        "{} ago · {} · {} · {}",
+                        age(now.saturating_sub(e.stamp)),
+                        e.kind,
+                        safe_text(&e.name),
+                        safe_text(&e.detail)
+                    ))
+                })
+                .collect()
         };
-        frame.render_widget(Paragraph::new(lines).block(Block::bordered().title(" Recent observed events ")), events);
+        frame.render_widget(
+            Paragraph::new(lines).block(Block::bordered().title(" Recent observed events ")),
+            events,
+        );
     }
-    frame.render_widget(Paragraph::new(" q quit  ↑↓ select  Enter detail  r refresh  ? legend ").style(Style::default().fg(Color::Cyan)), foot);
+    frame.render_widget(
+        Paragraph::new(" q quit  ↑↓ select  Enter detail  r refresh  ? legend ")
+            .style(Style::default().fg(Color::Cyan)),
+        foot,
+    );
 }
 
 fn age(secs: u64) -> String {
-    if secs >= 3600 { format!("{}h{}m", secs / 3600, secs % 3600 / 60) }
-    else if secs >= 60 { format!("{}m{}s", secs / 60, secs % 60) }
-    else { format!("{secs}s") }
+    if secs >= 3600 {
+        format!("{}h{}m", secs / 3600, secs % 3600 / 60)
+    } else if secs >= 60 {
+        format!("{}m{}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
 }
 
 fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let f = &app.view.fleet;
     let rows = &app.view.rows;
     let count = |state| rows.iter().filter(|r| r.state == state).count();
-    let mem = match f.memory { Some(true) => "held", Some(false) => "open", None => "unknown" };
-    let publication = f.publishers.map_or_else(|| "unknown".into(), |(active, queued)| format!("{active} active / {queued} waiting"));
-    let spool = f.spool.map_or_else(|| "unknown".into(), |(dirs, bytes)| {
-        format!("{dirs} / {}{}", crate::git::human_bytes(bytes), if bytes >= crate::SPOOL_BACKLOG_ALERT_BYTES { " !" } else { "" })
-    });
-    let now = crate::policy::timestamp_secs();
-    let freshness = if app.view.sampled == 0 { "Loading repository observations".into() } else {
-        format!("{}sample {} ago", if app.last_error.is_some() || now.saturating_sub(app.view.sampled) > 30 { "STALE · " } else { "" }, age(now.saturating_sub(app.view.sampled)))
+    let mem = match f.memory {
+        Some(true) => "held",
+        Some(false) => "open",
+        None => "unknown",
     };
-    let sample = app.last_error.as_ref().map_or(freshness.clone(), |error| format!("{freshness} · {error}"));
+    let publication = f.publishers.map_or_else(
+        || "unknown".into(),
+        |(active, queued)| format!("{active} active / {queued} waiting"),
+    );
+    let spool = f.spool.map_or_else(
+        || "unknown".into(),
+        |(dirs, bytes)| {
+            format!(
+                "{dirs} / {}{}",
+                crate::git::human_bytes(bytes),
+                if bytes >= crate::SPOOL_BACKLOG_ALERT_BYTES {
+                    " !"
+                } else {
+                    ""
+                }
+            )
+        },
+    );
+    let now = crate::policy::timestamp_secs();
+    let freshness = if app.view.sampled == 0 {
+        "Loading repository observations".into()
+    } else {
+        format!(
+            "{}sample {} ago",
+            if app.last_error.is_some() || now.saturating_sub(app.view.sampled) > 30 {
+                "STALE · "
+            } else {
+                ""
+            },
+            age(now.saturating_sub(app.view.sampled))
+        )
+    };
+    let sample = app
+        .last_error
+        .as_ref()
+        .map_or(freshness.clone(), |error| format!("{freshness} · {error}"));
     let text = vec![
         Line::from(vec![Span::styled(" dracon-sync ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)), Span::raw(format!("· {} · {} watched / {} shown · {} clean · {} queued · {} review · {} incomplete", if f.mode.is_empty() { "unobserved" } else { &f.mode }, f.inspected, rows.len(), count(State::Clean), count(State::Queued), rows.iter().filter(|r| r.concern.is_some()).count(), f.incomplete))]),
         Line::from(format!(" memory {mem} | publication {publication} | aged spools {spool} | {} recorded push holds", f.stuck)),
         Line::from(format!(" {sample}{}", if app.refreshing { " · refreshing" } else { "" })),
     ];
-    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }).block(Block::bordered().title(" Live repository monitor ")), area);
+    frame.render_widget(
+        Paragraph::new(text)
+            .wrap(Wrap { trim: true })
+            .block(Block::bordered().title(" Live repository monitor ")),
+        area,
+    );
 }
 
 fn row_color(row: &Row) -> Color {
-    if row.concern.is_some() { return Color::Red; }
+    if row.concern.is_some() {
+        return Color::Red;
+    }
     match row.state {
         State::Clean => Color::Green,
         State::Working | State::Publishing => Color::Cyan,
@@ -266,43 +454,133 @@ fn row_color(row: &Row) -> Color {
     }
 }
 fn counts(row: &Row) -> String {
-    row.git.as_ref().and_then(|g| g.delta).map_or_else(|| "?/?".into(), |(a,b)| format!("{a}/{b}"))
+    row.git
+        .as_ref()
+        .and_then(|g| g.delta)
+        .map_or_else(|| "?/?".into(), |(a, b)| format!("{a}/{b}"))
 }
 fn draw_list(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool) {
-    let items: Vec<ListItem> = app.view.rows.iter().map(|row| {
-        let label = if full_path { row.path.to_string_lossy() } else { name(&row.path).into() };
-        let time = row.age.map_or_else(|| "—".into(), age);
-        ListItem::new(Line::from(vec![
-            Span::styled(format!("{:<10} ", row.state.label()), Style::default().fg(row_color(row))),
-            Span::raw(format!("{}  {:>7} {:>6}  ", if row.concern.is_some() { "!" } else { " " }, counts(row), time)),
-            Span::raw(format!("{:<4} ", match row.push.as_ref() { Some(p) if p.succeeded => "OK", Some(_) => "FAIL", None => "—" })),
-            Span::raw(safe_text(&label)),
-        ]))
-    }).collect();
+    let items: Vec<ListItem> = app
+        .view
+        .rows
+        .iter()
+        .map(|row| {
+            let label = if full_path {
+                row.path.to_string_lossy()
+            } else {
+                name(&row.path).into()
+            };
+            let time = row.age.map_or_else(|| "—".into(), age);
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{:<10} ", row.state.label()),
+                    Style::default().fg(row_color(row)),
+                ),
+                Span::raw(format!(
+                    "{}  {:>7} {:>6}  ",
+                    if row.concern.is_some() { "!" } else { " " },
+                    counts(row),
+                    time
+                )),
+                Span::raw(format!(
+                    "{:<4} ",
+                    match row.push.as_ref() {
+                        Some(p) if p.succeeded => "OK",
+                        Some(_) => "FAIL",
+                        None => "—",
+                    }
+                )),
+                Span::raw(safe_text(&label)),
+            ]))
+        })
+        .collect();
     let block = Block::bordered().title(" Repositories · A/B · phase age · last push ");
     if items.is_empty() {
-        frame.render_widget(Paragraph::new(if app.view.sampled == 0 { "Waiting for the first sample…" } else { "No repositories match" }).block(block), area);
+        frame.render_widget(
+            Paragraph::new(if app.view.sampled == 0 {
+                "Waiting for the first sample…"
+            } else {
+                "No repositories match"
+            })
+            .block(block),
+            area,
+        );
     } else {
-        frame.render_stateful_widget(List::new(items).block(block).highlight_symbol("› ").highlight_style(Style::default().add_modifier(Modifier::REVERSED)), area, &mut app.list);
+        frame.render_stateful_widget(
+            List::new(items)
+                .block(block)
+                .highlight_symbol("› ")
+                .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
+            area,
+            &mut app.list,
+        );
     }
 }
 fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let mut text = Vec::new();
     if let Some(row) = app.list.selected().and_then(|i| app.view.rows.get(i)) {
         let sampled = app.view.sampled;
-        text.push(Line::styled(safe_text(name(&row.path)), Style::default().fg(row_color(row)).add_modifier(Modifier::BOLD)));
+        text.push(Line::styled(
+            safe_text(name(&row.path)),
+            Style::default()
+                .fg(row_color(row))
+                .add_modifier(Modifier::BOLD),
+        ));
         text.push(Line::from(safe_text(&row.path.to_string_lossy())));
-        text.push(Line::from(format!("{} · {} · age {}", row.state.label(), row.phase, row.age.map_or_else(|| "not measured".into(), age))));
+        text.push(Line::from(format!(
+            "{} · {} · age {}",
+            row.state.label(),
+            row.phase,
+            row.age.map_or_else(|| "not measured".into(), age)
+        )));
         if let Some(g) = &row.git {
-            text.push(Line::from(format!("Branch {} → {} · A/B {}", safe_text(&g.branch), safe_text(g.upstream.as_deref().unwrap_or("no upstream")), counts(row))));
-            text.push(Line::from(format!("Worktree candidates {} · staged {} · untracked {}", g.modified, g.staged, g.untracked)));
-            if g.tip.is_some() { text.push(Line::from(format!("Commit {} ago · {}", age(sampled.saturating_sub(g.committed_at)), safe_text(&g.subject)))); }
+            text.push(Line::from(format!(
+                "Branch {} → {} · A/B {}",
+                safe_text(&g.branch),
+                safe_text(g.upstream.as_deref().unwrap_or("no upstream")),
+                counts(row)
+            )));
+            text.push(Line::from(format!(
+                "Worktree candidates {} · staged {} · untracked {}",
+                g.modified, g.staged, g.untracked
+            )));
+            if g.tip.is_some() {
+                text.push(Line::from(format!(
+                    "Commit {} ago · {}",
+                    age(sampled.saturating_sub(g.committed_at)),
+                    safe_text(&g.subject)
+                )));
+            }
         }
-        text.push(Line::from(row.push.as_ref().map_or_else(|| "Last observed push: unknown".into(), |p| format!("Last observed push: {} · {} ago", if p.succeeded { "OK" } else { "FAILED" }, age(sampled.saturating_sub(p.attempted_at))))));
-        if let Some(note) = &row.concern { text.push(Line::styled(format!("Review: {}", safe_text(note)), Style::default().fg(Color::Red))); }
-        if let Some(note) = &row.warning { text.push(Line::from(format!("Incomplete: {}", safe_text(note)))); }
-    } else { text.push(Line::from("No repository selected")); }
-    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }).scroll((app.scroll, 0)).block(Block::bordered().title(" Selected repository ")), area);
+        text.push(Line::from(row.push.as_ref().map_or_else(
+            || "Last observed push: unknown".into(),
+            |p| {
+                format!(
+                    "Last observed push: {} · {} ago",
+                    if p.succeeded { "OK" } else { "FAILED" },
+                    age(sampled.saturating_sub(p.attempted_at))
+                )
+            },
+        )));
+        if let Some(note) = &row.concern {
+            text.push(Line::styled(
+                format!("Review: {}", safe_text(note)),
+                Style::default().fg(Color::Red),
+            ));
+        }
+        if let Some(note) = &row.warning {
+            text.push(Line::from(format!("Incomplete: {}", safe_text(note))));
+        }
+    } else {
+        text.push(Line::from("No repository selected"));
+    }
+    frame.render_widget(
+        Paragraph::new(text)
+            .wrap(Wrap { trim: true })
+            .scroll((app.scroll, 0))
+            .block(Block::bordered().title(" Selected repository ")),
+        area,
+    );
 }
 
 const HELP: &str = "Read-only monitor · no key changes repositories or daemon state.\n\n↑/↓ or j/k  Select a repository\nEnter / d   Open or close selected details\nPgUp/PgDn   Scroll help or details\nr           Refresh now (one observation at a time)\n? / h       Toggle this legend\nEsc         Back; q or Ctrl-C quits\n\nA/B: local commits ahead/behind the tracked upstream; ?/? = unknown.\nQUEUED: observed admission wait, not a failed push. PENDING: work visible, no current queue evidence.\nWORKING/PUBLISHING: a fresh scheduler phase. BACKOFF: retrying later.\n!: current review item. UNKNOWN: inspection or scheduler evidence missing.\nPush: last observed result, not a verdict on the current tip.\nWorktree candidates are stat-based without filters; use --table for the detailed one-shot diagnosis.\nEvents are session observations, not a persistent audit log.\nUse repos --table or --json without a terminal.";
