@@ -166,10 +166,9 @@ pub(super) async fn collect(opts: &Options, measure_spools: bool) -> Result<Snap
     let policy = crate::policy::SyncPolicy::load(&opts.policy)?;
     let roots = policy.watch_root_paths();
     let excludes = crate::exclude::excluded_dir_names_set(&policy);
-    let mut repos = tokio::task::spawn_blocking(move || crate::git::discover_git_repos(&roots, &excludes, &policy.exclude_repos, Some(&policy.system_repo))).await?;
-    let total = repos.len();
-    let policy = crate::policy::SyncPolicy::load(&opts.policy)?;
     let spool_floor = policy.epoch_spool_max_age_secs;
+    let repos = tokio::task::spawn_blocking(move || crate::git::discover_git_repos(&roots, &excludes, &policy.exclude_repos, Some(&policy.system_repo))).await?;
+    let total = repos.len();
     let spools = async {
         if !measure_spools { return None; }
         let mut stream = futures::stream::iter(repos.iter().map(|p| crate::git::sweep_epoch_spools(p, spool_floor, false))).buffer_unordered(2);
@@ -191,7 +190,6 @@ pub(super) async fn collect(opts: &Options, measure_spools: bool) -> Result<Snap
         })).buffer_unordered(4).collect::<Vec<_>>().await)
     };
     let (rows, spool) = tokio::join!(rows, spools);
-    repos.clear();
     let now = crate::policy::timestamp_secs();
     let scheduler = scheduler_evidence::load().filter(|s| s.is_fresh(now));
     let mode = if crate::policy::freeze_state_readonly(&opts.policy).is_some() {
@@ -218,7 +216,7 @@ pub(super) async fn collect(opts: &Options, measure_spools: bool) -> Result<Snap
         let first = git.as_ref().filter(|g| g.tip.is_none()).and_then(|g| crate::bucket_guard::first_commit::pending(&path, &g.branch, now));
         let blocker = first.map(|f| f.hint());
         let concern = blocker.clone()
-            .or_else(|| failure.map(|f| format!("Current-tip publication failure: {}", f.last_error)))
+            .or_else(|| failure.map(|f| format!("Current-tip publication failure: {}", crate::ownership::redact_url_credentials(&f.last_error))))
             .or_else(|| git.as_ref().and_then(|g| g.delta).filter(|&(a,b)| a > 0 && b > 0).map(|_| "Local and upstream histories diverged".into()))
             .or_else(|| crate::bucket_guard::pending_demotion(&path).ok().flatten().map(|d| d.summary()));
         let ev = scheduler.as_ref().and_then(|s| s.repos.get(&path));
