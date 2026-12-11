@@ -529,14 +529,19 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ""
     };
     let text = vec![
-        Line::from(vec![Span::styled(" dracon-sync ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)), Span::raw(format!("· {mode}{pause} · {} watched / {} shown · {} clean · {} queued · {} review · {} incomplete", f.inspected, app.shown.len(), count(State::Clean), count(State::Queued), rows().filter(|r| r.concern.is_some()).count(), f.incomplete))]),
+        Line::from(vec![Span::styled(" dracon-sync ", colored_style(Color::Cyan).add_modifier(Modifier::BOLD)), Span::raw(format!("· {mode}{pause} · {} watched / {} shown · {} clean · {} queued · {} review · {} incomplete", f.inspected, app.shown.len(), count(State::Clean), count(State::Queued), rows().filter(|r| r.concern.is_some()).count(), f.incomplete))]),
         Line::from(format!(" memory {mem} | publication {publication} | aged spools {spool} | {} recorded push holds", f.stuck)),
         Line::from(format!(" {sample}{}", if app.refreshing { " · refreshing" } else { "" })),
     ];
     frame.render_widget(
         Paragraph::new(text)
+            .style(screen_style())
             .wrap(Wrap { trim: true })
-            .block(Block::bordered().title(" Live repository monitor ")),
+            .block(
+                Block::bordered()
+                    .title(" Live repository monitor ")
+                    .style(screen_style()),
+            ),
         area,
     );
 }
@@ -558,77 +563,199 @@ fn counts(row: &Row) -> String {
         .and_then(|g| g.delta)
         .map_or_else(|| "?/?".into(), |(a, b)| format!("{a}/{b}"))
 }
-fn draw_list(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool) {
+fn change_counts(row: &Row) -> String {
+    row.git.as_ref().map_or_else(
+        || "?/?/?".into(),
+        |g| format!("{}/{}/{}", g.modified, g.staged, g.untracked),
+    )
+}
+
+fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool) {
     let current = app.view.scheduler_current(crate::policy::timestamp_secs());
-    let items: Vec<ListItem> = app
+    let show_branch = area.width >= 140;
+    let show_changes = area.width >= 96;
+    let show_delta = area.width >= 72;
+    let show_age = area.width >= 72;
+
+    let mut headers = vec![
+        Cell::from("#"),
+        Cell::from("Status"),
+        Cell::from("Repository"),
+    ];
+    let mut widths = vec![
+        Constraint::Length(4),
+        Constraint::Length(11),
+        Constraint::Min(14),
+    ];
+    if show_branch {
+        headers.push(Cell::from("Branch"));
+        widths.push(Constraint::Length(16));
+    }
+    if show_changes {
+        headers.push(Cell::from("M/S/U"));
+        widths.push(Constraint::Length(11));
+    }
+    if show_delta {
+        headers.push(Cell::from("A/B"));
+        widths.push(Constraint::Length(8));
+    }
+    if show_age {
+        headers.push(Cell::from("Age"));
+        widths.push(Constraint::Length(7));
+    }
+    headers.push(Cell::from("Push"));
+    widths.push(Constraint::Length(6));
+    let header = TableRow::new(headers)
+        .style(colored_style(Color::Cyan).add_modifier(Modifier::BOLD))
+        .height(1);
+
+    let rows: Vec<TableRow> = app
         .shown
         .iter()
-        .map(|&i| &app.view.rows[i])
-        .map(|row| {
+        .enumerate()
+        .map(|(position, &i)| {
+            let row = &app.view.rows[i];
             let (state, _, phase_age) = row.activity_at(current);
+            let state_color = row_color(row, state);
             let label = if full_path {
-                row.path.to_string_lossy()
+                row.path.to_string_lossy().into_owned()
             } else {
-                name(&row.path).into()
+                name(&row.path).to_owned()
             };
-            let time = phase_age.map_or_else(|| "—".into(), age);
-            ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!("{:<10} ", state.label()),
-                    Style::default().fg(row_color(row, state)),
-                ),
-                Span::raw(format!(
-                    "{}  {:>7} {:>6}  ",
-                    if row.concern.is_some() { "!" } else { " " },
-                    counts(row),
-                    time
-                )),
-                Span::raw(format!(
-                    "{:<4} ",
-                    match row.push.as_ref() {
-                        Some(p) if p.succeeded => "OK",
-                        Some(_) => "FAIL",
-                        None => "—",
-                    }
-                )),
-                Span::raw(safe_text(&label)),
-            ]))
+            let repository = if row.concern.is_some() {
+                format!("! {}", safe_text(&label))
+            } else {
+                safe_text(&label)
+            };
+            let repository_style = if row.concern.is_some() {
+                colored_style(Color::Red).add_modifier(Modifier::BOLD)
+            } else {
+                screen_style()
+            };
+            let (push_text, push_color) = match row.push.as_ref() {
+                Some(push) if push.succeeded => ("OK", Color::Green),
+                Some(_) => ("FAIL", Color::Red),
+                None => ("—", Color::Gray),
+            };
+
+            let mut cells = vec![
+                Cell::from((position + 1).to_string()).style(screen_style()),
+                Cell::from(state.label()).style(colored_style(state_color)),
+                Cell::from(repository).style(repository_style),
+            ];
+            if show_branch {
+                let branch = row
+                    .git
+                    .as_ref()
+                    .map_or("—", |g| if g.branch.is_empty() { "—" } else { &g.branch });
+                cells.push(Cell::from(safe_text(branch)).style(colored_style(Color::Cyan)));
+            }
+            if show_changes {
+                cells.push(Cell::from(change_counts(row)).style(screen_style()));
+            }
+            if show_delta {
+                cells.push(Cell::from(counts(row)).style(screen_style()));
+            }
+            if show_age {
+                let time = phase_age.map_or_else(|| "—".into(), age);
+                cells.push(Cell::from(time).style(screen_style()));
+            }
+            cells.push(Cell::from(push_text).style(colored_style(push_color)));
+            TableRow::new(cells).style(screen_style()).height(1)
         })
         .collect();
-    let block = Block::bordered().title(" Repositories · A/B · phase age · last push ");
-    if items.is_empty() {
+
+    let block = Block::bordered()
+        .title(" Repositories ")
+        .style(screen_style());
+    if rows.is_empty() {
         frame.render_widget(
             Paragraph::new(if app.view.sampled == 0 {
                 "Waiting for the first sample…"
             } else {
                 "No repositories match"
             })
+            .style(screen_style())
             .block(block),
             area,
         );
     } else {
         frame.render_stateful_widget(
-            List::new(items)
+            Table::new(rows, widths)
+                .header(header)
                 .block(block)
-                .highlight_symbol("› ")
-                .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
+                .style(screen_style())
+                .column_spacing(1)
+                .highlight_style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .highlight_symbol("› "),
             area,
-            &mut app.list,
+            &mut app.table,
         );
+    }
+}
+
+fn draw_legend(frame: &mut Frame<'_>, area: Rect) {
+    if area.height == 0 {
+        return;
+    }
+    let dim = colored_style(Color::Gray);
+    let spans = vec![
+        Span::styled("CLEAN ", colored_style(Color::Green)),
+        Span::styled("aligned · ", dim),
+        Span::styled("QUEUED ", colored_style(Color::Yellow)),
+        Span::styled("waiting · ", dim),
+        Span::styled("WORKING/PUBLISHING ", colored_style(Color::Cyan)),
+        Span::styled("active · ", dim),
+        Span::styled("BACKOFF ", colored_style(Color::Yellow)),
+        Span::styled("retry · ", dim),
+        Span::styled("BLOCKED ", colored_style(Color::Red)),
+        Span::styled("held · ", dim),
+        Span::styled("PAUSED ", colored_style(Color::Yellow)),
+        Span::styled("paused · ", dim),
+        Span::styled("UNKNOWN ", colored_style(Color::Gray)),
+        Span::styled("no fresh evidence · ", dim),
+        Span::styled("! ", colored_style(Color::Red).add_modifier(Modifier::BOLD)),
+        Span::styled("review · ", dim),
+        Span::styled("A/B ", screen_style()),
+        Span::styled("ahead/behind · ", dim),
+        Span::styled("M/S/U ", screen_style()),
+        Span::styled("modified/staged/untracked · ", dim),
+        Span::styled("OK", colored_style(Color::Green)),
+        Span::styled("/", dim),
+        Span::styled("FAIL", colored_style(Color::Red)),
+        Span::styled(" last push", dim),
+    ];
+    let paragraph = Paragraph::new(Line::from(spans))
+        .style(screen_style())
+        .wrap(Wrap { trim: true });
+    if area.height >= 3 {
+        frame.render_widget(
+            paragraph.block(
+                Block::bordered()
+                    .title(" Legend ")
+                    .style(screen_style()),
+            ),
+            area,
+        );
+    } else {
+        frame.render_widget(paragraph, area);
     }
 }
 fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let mut text = Vec::new();
-    if let Some(&i) = app.list.selected().and_then(|i| app.shown.get(i)) {
+    if let Some(&i) = app.table.selected().and_then(|i| app.shown.get(i)) {
         let row = &app.view.rows[i];
         let sampled = app.view.sampled;
         let current = app.view.scheduler_current(crate::policy::timestamp_secs());
         let (state, phase, phase_age) = row.activity_at(current);
         text.push(Line::styled(
             safe_text(name(&row.path)),
-            Style::default()
-                .fg(row_color(row, state))
-                .add_modifier(Modifier::BOLD),
+            colored_style(row_color(row, state)).add_modifier(Modifier::BOLD),
         ));
         text.push(Line::from(safe_text(&row.path.to_string_lossy())));
         text.push(Line::from(format!(
@@ -669,7 +796,7 @@ fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
         if let Some(note) = &row.concern {
             text.push(Line::styled(
                 format!("Review: {}", safe_text(note)),
-                Style::default().fg(Color::Red),
+                colored_style(Color::Red),
             ));
         }
         if let Some(note) = &row.warning {
@@ -680,9 +807,14 @@ fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
     frame.render_widget(
         Paragraph::new(text)
+            .style(screen_style())
             .wrap(Wrap { trim: true })
             .scroll((app.scroll, 0))
-            .block(Block::bordered().title(" Selected repository ")),
+            .block(
+                Block::bordered()
+                    .title(" Selected repository ")
+                    .style(screen_style()),
+            ),
         area,
     );
 }
