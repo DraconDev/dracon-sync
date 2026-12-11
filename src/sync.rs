@@ -4273,9 +4273,9 @@ async fn publish_backlog_after_index_deferral(
     Ok(Some(SyncOutcome::Blocked))
 }
 
-// Prefer new files in an oversubscribed regular batch so generated output
-// cannot sit behind an older tracked-edit backlog. Tracked changes fill any
-// remaining slots, preserving input order within each class.
+// Reserve slots for new files and tracked changes in oversubscribed batches,
+// so neither can starve behind the other. Let either class use vacant slots
+// and preserve the input order within each class.
 fn select_regular_batch(
     entries: Vec<&dracon_git::types::DiffFile>,
     slots: usize,
@@ -4286,7 +4286,9 @@ fn select_regular_batch(
     let (added, tracked): (Vec<_>, Vec<_>) = entries
         .into_iter()
         .partition(|entry| entry.status == dracon_git::types::FileStatus::Added);
-    let take_added = added.len().min(slots);
+    let take_added = added
+        .len()
+        .min(slots.div_ceil(2).max(slots.saturating_sub(tracked.len())));
     added
         .into_iter()
         .take(take_added)
@@ -4386,7 +4388,10 @@ async fn stage_commit_and_push(
                 .iter()
                 .map(|e| e.path.to_string_lossy().to_string())
                 .collect();
+            // Don't manufacture a staged index that the subsequent epoch
+            // would permanently refuse, including on an unlimited content turn.
             let max_batch = policy.stage_batch_limit().min(policy.captured_stage_limit());
+            let total_to_stage = regular_entries.len() + gitlink_paths.len();
             let regular_slots = max_batch.saturating_sub(gitlink_paths.len());
             let regular_paths: Vec<String> = select_regular_batch(regular_entries, regular_slots)
                 .into_iter()
@@ -4412,7 +4417,6 @@ async fn stage_commit_and_push(
             // non-recursive index entries that drive the parent's submodule-
             // gitlink convergence); regular files fill the remainder. Deferred
             // entries stay dirty and are picked up by the next cycle.
-            let total_to_stage = regular_paths.len() + gitlink_paths.len();
             let (regular_paths, gitlink_paths) = if total_to_stage > max_batch {
                 eprintln!(
                     "📦 batching {} entries into chunks of {}",
@@ -13478,11 +13482,11 @@ trusted_authors = ["test"]
         bulk_fixture_sync(&repo, &policy).await.unwrap();
         assert_eq!(bulk_fixture_delta(&repo), (220, 0, 0));
         bulk_fixture_sync(&repo, &policy).await.unwrap();
-        assert_eq!(bulk_fixture_delta(&repo), (0, 100, 0));
+        assert_eq!(bulk_fixture_delta(&repo), (0, 99, 1));
         bulk_fixture_sync(&repo, &policy).await.unwrap();
         assert_eq!(bulk_fixture_delta(&repo), (220, 0, 0));
         bulk_fixture_sync(&repo, &policy).await.unwrap();
-        assert_eq!(bulk_fixture_delta(&repo), (0, 20, 1));
+        assert_eq!(bulk_fixture_delta(&repo), (0, 21, 0));
     }
 
     #[test]
@@ -13506,7 +13510,7 @@ trusted_authors = ["test"]
                 .iter()
                 .filter(|entry| entry.status == FileStatus::Added)
                 .count(),
-            100
+            50
         );
         assert!(select(0).is_empty());
         let all = select(usize::MAX);
