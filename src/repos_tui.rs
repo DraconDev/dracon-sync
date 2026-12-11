@@ -45,9 +45,14 @@ struct Screen;
 impl Screen {
     fn enter() -> Result<Self> {
         enable_raw_mode().context("enable terminal raw mode")?;
-        let guard = Self;
-        execute!(io::stdout(), EnterAlternateScreen, Hide)?;
-        Ok(guard)
+        if let Err(error) = execute!(io::stdout(), EnterAlternateScreen, Hide) {
+            // If terminal setup fails after raw mode is enabled, there is no
+            // guard to drop yet. Restore both terminal modes before returning.
+            let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+            let _ = disable_raw_mode();
+            return Err(error).context("enter terminal alternate screen");
+        }
+        Ok(Self)
     }
 }
 impl Drop for Screen {
