@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Options {
     pub policy: PathBuf,
     pub repo: Option<String>,
@@ -76,6 +76,7 @@ impl Drop for Screen {
 #[derive(Default)]
 struct App {
     view: Snapshot,
+    shown: Vec<usize>,
     selected: Option<PathBuf>,
     list: ListState,
     panel: Panel,
@@ -128,7 +129,7 @@ mod safety_tests {
 }
 
 impl App {
-    fn apply(&mut self, next: Snapshot) {
+    fn apply(&mut self, next: Snapshot, opts: &Options) {
         let old = self
             .view
             .rows
@@ -192,18 +193,13 @@ impl App {
             }
         }
         self.view = next;
-        let index = self
-            .selected
-            .as_ref()
-            .and_then(|p| self.view.rows.iter().position(|r| &r.path == p))
-            .or_else(|| {
-                (!self.view.rows.is_empty()).then_some(
-                    self.list
-                        .selected()
-                        .unwrap_or(0)
-                        .min(self.view.rows.len().saturating_sub(1)),
-                )
-            });
+        self.shown = self.view.rows.iter().enumerate().filter_map(|(i, row)| {
+            let show = if opts.only_concern { row.concern.is_some() } else if opts.only_warn { row.concern.is_none() && row.warning.is_some() } else { true };
+            show.then_some(i)
+        }).collect();
+        let index = self.selected.as_ref().and_then(|p| self.shown.iter().position(|&i| &self.view.rows[i].path == p)).or_else(|| {
+            (!self.shown.is_empty()).then_some(self.list.selected().unwrap_or(0).min(self.shown.len().saturating_sub(1)))
+        });
         self.select(index);
         self.last_error = None;
     }
@@ -211,8 +207,8 @@ impl App {
     fn select(&mut self, index: Option<usize>) {
         self.list.select(index);
         let path = index
-            .and_then(|i| self.view.rows.get(i))
-            .map(|row| row.path.clone());
+            .and_then(|i| self.shown.get(i))
+            .map(|&i| self.view.rows[i].path.clone());
         if self.selected != path {
             self.scroll = 0;
         }
@@ -259,7 +255,7 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') if self.panel == Panel::Monitor => self.select(
                 self.list
                     .selected()
-                    .map(|i| (i + 1).min(self.view.rows.len().saturating_sub(1))),
+                    .map(|i| (i + 1).min(self.shown.len().saturating_sub(1))),
             ),
             _ => {}
         }
@@ -351,7 +347,7 @@ async fn event_loop(
                 app.refreshing = false;
                 next = Instant::now() + REFRESH;
                 match result {
-                    Some(Ok(snapshot)) if !late => app.apply(snapshot),
+                    Some(Ok(snapshot)) if !late => app.apply(snapshot, opts),
                     Some(Err(error)) if !late => app.last_error = Some(safe_text(&error.to_string())),
                     _ => app.last_error = Some(if late { "repository observation timed out" } else { "observer exited without a sample" }.into()),
                 }
@@ -455,10 +451,10 @@ fn age(secs: u64) -> String {
 
 fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let f = &app.view.fleet;
-    let rows = &app.view.rows;
-    let count = |state| rows.iter().filter(|r| r.state == state).count();
     let now = crate::policy::timestamp_secs();
     let current = app.view.scheduler_current(now);
+    let rows = || app.shown.iter().map(|&i| &app.view.rows[i]);
+    let count = |state| rows().filter(|r| r.activity_at(current).0 == state).count();
     let mem = match f.memory.filter(|_| current) {
         Some(true) => "held",
         Some(false) => "open",
@@ -515,7 +511,7 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ""
     };
     let text = vec![
-        Line::from(vec![Span::styled(" dracon-sync ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)), Span::raw(format!("· {} · {} watched / {} shown · {} clean · {} queued · {} review · {} incomplete", format!("{mode}{pause}"), f.inspected, rows.len(), count(State::Clean), count(State::Queued), rows.iter().filter(|r| r.concern.is_some()).count(), f.incomplete))]),
+        Line::from(vec![Span::styled(" dracon-sync ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)), Span::raw(format!("· {mode}{pause} · {} watched / {} shown · {} clean · {} queued · {} review · {} incomplete", f.inspected, app.shown.len(), count(State::Clean), count(State::Queued), rows().filter(|r| r.concern.is_some()).count(), f.incomplete))]),
         Line::from(format!(" memory {mem} | publication {publication} | aged spools {spool} | {} recorded push holds", f.stuck)),
         Line::from(format!(" {sample}{}", if app.refreshing { " · refreshing" } else { "" })),
     ];
@@ -527,11 +523,11 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     );
 }
 
-fn row_color(row: &Row) -> Color {
+fn row_color(row: &Row, state: State) -> Color {
     if row.concern.is_some() {
         return Color::Red;
     }
-    match row.state {
+    match state {
         State::Clean => Color::Green,
         State::Working | State::Publishing => Color::Cyan,
         State::Unknown => Color::Gray,
@@ -545,21 +541,19 @@ fn counts(row: &Row) -> String {
         .map_or_else(|| "?/?".into(), |(a, b)| format!("{a}/{b}"))
 }
 fn draw_list(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool) {
-    let items: Vec<ListItem> = app
-        .view
-        .rows
-        .iter()
-        .map(|row| {
+    let current = app.view.scheduler_current(crate::policy::timestamp_secs());
+    let items: Vec<ListItem> = app.shown.iter().map(|&i| &app.view.rows[i]).map(|row| {
+            let (state, _, phase_age) = row.activity_at(current);
             let label = if full_path {
                 row.path.to_string_lossy()
             } else {
                 name(&row.path).into()
             };
-            let time = row.age.map_or_else(|| "—".into(), age);
+            let time = phase_age.map_or_else(|| "—".into(), age);
             ListItem::new(Line::from(vec![
                 Span::styled(
-                    format!("{:<10} ", row.state.label()),
-                    Style::default().fg(row_color(row)),
+                    format!("{:<10} ", state.label()),
+                    Style::default().fg(row_color(row, state)),
                 ),
                 Span::raw(format!(
                     "{}  {:>7} {:>6}  ",
@@ -603,20 +597,23 @@ fn draw_list(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool) 
 }
 fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let mut text = Vec::new();
-    if let Some(row) = app.list.selected().and_then(|i| app.view.rows.get(i)) {
+    if let Some(&i) = app.list.selected().and_then(|i| app.shown.get(i)) {
+        let row = &app.view.rows[i];
         let sampled = app.view.sampled;
+        let current = app.view.scheduler_current(crate::policy::timestamp_secs());
+        let (state, phase, phase_age) = row.activity_at(current);
         text.push(Line::styled(
             safe_text(name(&row.path)),
             Style::default()
-                .fg(row_color(row))
+                .fg(row_color(row, state))
                 .add_modifier(Modifier::BOLD),
         ));
         text.push(Line::from(safe_text(&row.path.to_string_lossy())));
         text.push(Line::from(format!(
             "{} · {} · age {}",
-            row.state.label(),
-            row.phase,
-            row.age.map_or_else(|| "not measured".into(), age)
+            state.label(),
+            phase,
+            phase_age.map_or_else(|| "not measured".into(), age)
         )));
         if let Some(g) = &row.git {
             text.push(Line::from(format!(
