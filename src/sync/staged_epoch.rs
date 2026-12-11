@@ -1956,13 +1956,13 @@ mod tests {
             .await
             .unwrap();
         // The captured-intent bound still exists; it is just its own knob.
-        policy.max_captured_staged_files = 100;
+        policy.max_captured_staged_files = Some(100);
         assert_eq!(policy.captured_deletion_limit(), 100);
         assert!(epoch
             .eligible(root.path(), &policy, &BTreeSet::new())
             .await
             .is_err());
-        policy.max_captured_staged_files = 0;
+        policy.max_captured_staged_files = Some(0);
         assert_eq!(policy.captured_deletion_limit(), usize::MAX);
         assert_eq!(policy.captured_stage_limit(), usize::MAX);
         policy.max_stage_file_bytes = 1;
@@ -2042,7 +2042,7 @@ mod tests {
             .expect("127 already-staged small files must not be refused forever");
 
         // The captured-intent ceiling still bounds tree materialization.
-        policy.max_captured_staged_files = 126;
+        policy.max_captured_staged_files = Some(126);
         assert!(
             epoch
                 .eligible(root.path(), &policy, &BTreeSet::new())
@@ -2052,7 +2052,7 @@ mod tests {
         );
 
         // And per-file guards are unaffected by the count change.
-        policy.max_captured_staged_files = 10_000;
+        policy.max_captured_staged_files = Some(10_000);
         policy.max_stage_file_bytes = 1;
         assert!(
             epoch

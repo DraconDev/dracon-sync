@@ -13446,7 +13446,7 @@ trusted_authors = ["test"]
     async fn bulk_deletion_yields_to_content_with_another_full_batch_waiting() {
         let tmp = tempfile::tempdir().unwrap();
         let (repo, mut policy) = bulk_deletion_fixture(&tmp, 440);
-        policy.max_captured_staged_files = 220;
+        policy.max_captured_staged_files = Some(220);
         std::fs::write(repo.join("new.txt"), b"not starved\n").unwrap();
         bulk_fixture_sync(&repo, &policy).await.unwrap();
         assert_eq!(bulk_fixture_delta(&repo), (220, 0, 0));
