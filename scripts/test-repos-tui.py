@@ -70,7 +70,7 @@ def main_smoke(child, key, wait_text, resize, raw):
     wait_text(b"Liverepositorymonitor")
     wait_text(b"fixture-repository")
     wait_text(b"agedspools")
-    wait_text(b"PAUSED")
+    wait_text(b"QUEUED")
     offset = len(raw)
     key(b"\r")
     wait_text(b"Selectedrepository", offset)
@@ -126,8 +126,8 @@ def run(binary):
         scheduler = state / "dracon/dracon-sync-scheduler-evidence.json"
         scheduler.parent.mkdir()
         scheduler.write_text(json.dumps(dict(version=1, written_at=int(time.time()), mode="running",
-             memory_admission_held=False, repos={str(repo): dict(phase="Queued", execution_secs=None,
-             retry_secs=None, dirty_secs=24, eligible=True, admitted_secs=10, publication_phase="Queued", publication_secs=9)})))
+             memory_admission_held=False, repos={str(repo): dict(phase="queued", execution_secs=None,
+             retry_secs=None, dirty_secs=24, eligible=True, admitted_secs=10, publication_phase="queued", publication_secs=9)})))
         before = {p: p.read_bytes() for p in [freeze, scheduler, repo / ".git/index", repo / ".git/refs/heads/main", repo / "book.txt", repo / "new.txt"]}
         command = [binary, "repos"]
 
