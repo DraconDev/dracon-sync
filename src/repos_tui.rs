@@ -26,6 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone)]
 pub(crate) struct Options {
     pub policy: PathBuf,
     pub repo: Option<String>,
@@ -39,7 +40,6 @@ pub(crate) struct Options {
 const POLL: Duration = Duration::from_millis(120);
 const REFRESH: Duration = Duration::from_secs(4);
 const SPOOL_REFRESH: Duration = Duration::from_secs(60);
-const DEADLINE: Duration = Duration::from_secs(24);
 
 struct Screen;
 impl Screen {
@@ -308,10 +308,11 @@ async fn event_loop(
             let spools = app
                 .spool_sample
                 .is_none_or(|when| when.elapsed() >= SPOOL_REFRESH);
-            observation = Some(Box::pin(tokio::time::timeout(
-                DEADLINE,
-                model::collect(opts, spools),
-            )));
+            // The observer owns its blocking filesystem work on a detached,
+            // single-purpose thread. Keeping this receiver until completion
+            // prevents refresh storms from creating overlapping walks, while
+            // the terminal loop remains available for input and quit.
+            observation = Some(model::spawn(opts.clone(), spools)?);
         }
         terminal.draw(|frame| draw(frame, &mut app, opts.full_path))?;
         tokio::select! {
@@ -333,7 +334,7 @@ async fn event_loop(
                     }
                     Err(_) => {
                         app.invalidate_observation();
-                        app.last_error = Some("observation deadline exceeded".into());
+                        app.last_error = Some("observer worker exited before returning a sample".into());
                         next += REFRESH;
                     }
                 }
