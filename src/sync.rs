@@ -247,10 +247,7 @@ pub(crate) async fn count_ahead_commits(repo: &Path) -> Result<u64> {
             format!("refs/remotes/{}/{}", mirror, branch),
         ));
         if branch != "main" {
-            candidates.push((
-                mirror.to_owned(),
-                format!("refs/remotes/{}/main", mirror),
-            ));
+            candidates.push((mirror.to_owned(), format!("refs/remotes/{}/main", mirror)));
         }
     }
     let mut max_count: Option<u64> = None;
