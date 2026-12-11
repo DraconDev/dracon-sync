@@ -729,7 +729,7 @@ pub(super) async fn inventory(opts: Options) -> Result<(usize, u64)> {
     Ok(total)
 }
 
-pub(super) fn sort_rows(rows: &mut Vec<Row>, sort: &str) {
+pub(super) fn sort_rows(rows: &mut [Row], sort: &str) {
     rows.sort_by(|a, b| {
         let order = match sort {
             "name" => name(&a.path).cmp(name(&b.path)),

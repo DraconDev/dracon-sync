@@ -878,7 +878,7 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
                     }
                     Col::Touched => {
                         let author = git.and_then(|g| {
-                            (g.tip.is_some() && !g.author.is_empty()).then(|| g.author.as_str())
+                            (g.tip.is_some() && !g.author.is_empty()).then_some(g.author.as_str())
                         });
                         match author {
                             Some(author) => {
