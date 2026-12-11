@@ -13278,6 +13278,91 @@ trusted_authors = ["test"]
         assert!(!repo.join(".git/index.lock").exists());
     }
 
+    // Seed real Git objects/index without creating then unlinking a hundred
+    // thousand files. Native status must discover the missing tracked paths.
+    fn bulk_deletion_fixture(tmp: &tempfile::TempDir, count: usize) -> (PathBuf, SyncPolicy) {
+        use std::{io::Write, process::Stdio};
+        let repo = init_test_repo(tmp, "bulk-deletion-epoch");
+        assert!(git_cmd(&repo, &["config", "core.hooksPath", ".git/hooks"]).status.success());
+        std::fs::write(repo.join("keep.txt"), b"old contents\n").unwrap();
+        assert!(git_cmd(&repo, &["add", "--", "keep.txt"]).status.success());
+        let blob = String::from_utf8(git_cmd(&repo, &["rev-parse", ":keep.txt"]).stdout).unwrap();
+        let mut child = crate::git::git_cmd().current_dir(&repo)
+            .args(["update-index", "-z", "--index-info"])
+            .stdin(Stdio::piped()).spawn().unwrap();
+        let mut input = std::io::BufWriter::new(child.stdin.take().unwrap());
+        for n in 0..count {
+            write!(input, "100644 {}\tarchive-set/volume-{:03}/chapter-{n:06}.txt\0", blob.trim(), n / 1000).unwrap();
+        }
+        input.flush().unwrap();
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        let base = git_cmd(&repo, &["-c", "commit.gpgSign=false", "commit", "-qm", "base"]);
+        assert!(base.status.success(), "{}", String::from_utf8_lossy(&base.stderr));
+        let mut policy: SyncPolicy = toml::from_str(r#"
+            auto_push = false
+            auto_pull = false
+            standard_files_auto = false
+            build_artifact_cleanup = false
+            max_stage_batch_files = 100
+            stage_op_timeout_secs = 120
+        "#).unwrap();
+        policy.watch_roots = vec![tmp.path().to_string_lossy().into_owned()];
+        (repo, policy)
+    }
+
+    async fn bulk_fixture_sync(repo: &Path, policy: &SyncPolicy) -> Result<SyncOutcome> {
+        tokio::time::timeout(Duration::from_secs(150), sync_repo_with_ahead_since(
+            repo, policy, &BTreeSet::new(), 5, None, false, None, None, true,
+        )).await.expect("bounded real bulk epoch")
+    }
+
+    fn bulk_fixture_delta(repo: &Path) -> (usize, usize, usize) {
+        let delta = git_cmd(repo, &["diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", "HEAD"]);
+        assert!(delta.status.success());
+        let (mut deletes, mut adds, mut edits) = (0, 0, 0);
+        for line in String::from_utf8(delta.stdout).unwrap().lines() {
+            match line.as_bytes().first() {
+                Some(b'D') => deletes += 1,
+                Some(b'A') => adds += 1,
+                Some(b'M') => edits += 1,
+                _ => panic!("unexpected delta {line:?}"),
+            }
+        }
+        (deletes, adds, edits)
+    }
+
+    #[tokio::test]
+    async fn bulk_deletion_100k_is_one_commit_and_leaves_new_payload_for_followup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mut policy) = bulk_deletion_fixture(&tmp, 100_001);
+        policy.auto_commit_exclude_patterns = vec!["**/chapter-100000.txt".into()];
+        std::fs::write(repo.join("new.txt"), b"new writer payload\n").unwrap();
+        std::fs::write(repo.join("keep.txt"), b"edited writer payload\n").unwrap();
+        bulk_fixture_sync(&repo, &policy).await.unwrap();
+        assert_eq!(bulk_fixture_delta(&repo), (100_000, 0, 0));
+        assert_eq!(git_cmd(&repo, &["show", "HEAD:keep.txt"]).stdout, b"old contents\n");
+        assert!(repo.join("new.txt").is_file());
+        assert!(git_cmd(&repo, &["cat-file", "-e", "HEAD:archive-set/volume-100/chapter-100000.txt"]).status.success());
+        bulk_fixture_sync(&repo, &policy).await.unwrap();
+        assert_eq!(bulk_fixture_delta(&repo), (0, 1, 1));
+        assert_eq!(git_cmd(&repo, &["show", "HEAD:new.txt"]).stdout, b"new writer payload\n");
+    }
+
+    #[tokio::test]
+    async fn bulk_deletion_yields_to_content_with_another_full_batch_waiting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mut policy) = bulk_deletion_fixture(&tmp, 440);
+        policy.max_captured_staged_files = Some(220);
+        std::fs::write(repo.join("new.txt"), b"not starved\n").unwrap();
+        bulk_fixture_sync(&repo, &policy).await.unwrap();
+        assert_eq!(bulk_fixture_delta(&repo), (220, 0, 0));
+        bulk_fixture_sync(&repo, &policy).await.unwrap();
+        assert_eq!(bulk_fixture_delta(&repo), (0, 1, 0));
+        bulk_fixture_sync(&repo, &policy).await.unwrap();
+        assert_eq!(bulk_fixture_delta(&repo), (220, 0, 0));
+    }
+
     #[tokio::test]
     async fn captured_epoch_commits_partial_index_and_keeps_unstaged_work() {
         let tmp = tempfile::tempdir().unwrap();
