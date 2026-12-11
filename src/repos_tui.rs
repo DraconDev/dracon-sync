@@ -64,6 +64,7 @@ struct App {
     full_detail: bool,
     last_refresh: Instant,
     last_error: Option<String>,
+    force_refresh: bool,
     previous: HashMap<String, String>,
     events: VecDeque<String>,
     args: Vec<String>,
@@ -104,6 +105,7 @@ pub(crate) async fn run(
         full_detail: false,
         last_refresh: Instant::now(),
         last_error: None,
+        force_refresh: false,
         previous: HashMap::new(),
         events: VecDeque::new(),
         args,
@@ -130,6 +132,18 @@ async fn event_loop(
     refresh.tick().await;
     loop {
         terminal.draw(|frame| draw(frame, app))?;
+        if app.force_refresh {
+            app.force_refresh = false;
+            match fetch(&app.args).await {
+                Ok(payload) => {
+                    app.payload = payload;
+                    app.last_error = None;
+                    app.last_refresh = Instant::now();
+                    app.record_changes();
+                }
+                Err(error) => app.last_error = Some(format!("refresh failed: {error:#}")),
+            }
+        }
         tokio::select! {
             _ = refresh.tick() => {
                 match fetch(&app.args).await {
@@ -189,7 +203,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             false
         }
         KeyCode::Char('r') => {
-            app.last_refresh = Instant::now() - Duration::from_secs(3);
+            app.force_refresh = true;
             false
         }
         _ => false,
