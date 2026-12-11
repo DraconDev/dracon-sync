@@ -232,13 +232,18 @@ impl Epoch {
     }
 
     pub(super) fn is_gitlink(&self, path: &Path) -> bool {
-        self.snapshot.entries.get(path.as_os_str().as_encoded_bytes())
+        self.snapshot
+            .entries
+            .get(path.as_os_str().as_encoded_bytes())
             .is_some_and(|entry| entry.mode == 0o160000)
     }
 
     pub(super) fn can_bulk_delete(&self, entry: &dracon_git::types::DiffFile) -> bool {
         entry.status == dracon_git::types::FileStatus::Deleted
-            && self.snapshot.entries.get(entry.path.as_os_str().as_encoded_bytes())
+            && self
+                .snapshot
+                .entries
+                .get(entry.path.as_os_str().as_encoded_bytes())
                 .is_some_and(|entry| matches!(entry.mode, 0o100644 | 0o100755 | 0o120000))
     }
 
@@ -248,10 +253,21 @@ impl Epoch {
         };
         // Classify the exact previous tree delta, not its message (hooks may
         // rewrite the subject). No mutable in-memory cursor can be lost on restart.
-        let output = git(repo, &[
-            "--no-replace-objects", "diff-tree", "--no-commit-id", "--name-status",
-            "--no-renames", "-r", "-z", oid,
-        ], None).await?;
+        let output = git(
+            repo,
+            &[
+                "--no-replace-objects",
+                "diff-tree",
+                "--no-commit-id",
+                "--name-status",
+                "--no-renames",
+                "-r",
+                "-z",
+                oid,
+            ],
+            None,
+        )
+        .await?;
         let Some(records) = output.stdout.strip_suffix(&[0]) else {
             return Ok(false);
         };
@@ -1077,7 +1093,8 @@ impl Staging {
         cleanup: bool,
         dry_run: bool,
     ) -> Result<Epoch> {
-        self.finish_candidate(repo, policy, excluded, cleanup, dry_run, None).await
+        self.finish_candidate(repo, policy, excluded, cleanup, dry_run, None)
+            .await
     }
 
     pub(super) async fn finish_bulk_deletion(
@@ -1088,7 +1105,8 @@ impl Staging {
         missing: &[&dracon_git::types::DiffFile],
         dry_run: bool,
     ) -> Result<Epoch> {
-        self.finish_candidate(repo, policy, excluded, false, dry_run, Some(missing)).await
+        self.finish_candidate(repo, policy, excluded, false, dry_run, Some(missing))
+            .await
     }
 
     async fn finish_candidate(
@@ -1114,20 +1132,43 @@ impl Staging {
                 // in the spool. Reuse the same immutable tree writer as commit.
                 let mut candidate = self.baseline.snapshot.clone();
                 for entry in missing {
-                    ensure!(Instant::now() < deadline, "bulk deletion selection deadline expired");
-                    ensure!(self.baseline.can_bulk_delete(entry), "bulk deletion path not an eligible baseline entry");
-                    ensure!(candidate.entries.remove(entry.path.as_os_str().as_encoded_bytes()).is_some(),
-                        "duplicate bulk deletion path");
+                    ensure!(
+                        Instant::now() < deadline,
+                        "bulk deletion selection deadline expired"
+                    );
+                    ensure!(
+                        self.baseline.can_bulk_delete(entry),
+                        "bulk deletion path not an eligible baseline entry"
+                    );
+                    ensure!(
+                        candidate
+                            .entries
+                            .remove(entry.path.as_os_str().as_encoded_bytes())
+                            .is_some(),
+                        "duplicate bulk deletion path"
+                    );
                 }
                 let tree = candidate.materialize_tree(repo, deadline).await?;
-                run_index_git(repo, &["--no-replace-objects", "read-tree", &tree], 3600,
-                    "select bulk deletion candidate", Some(&self.index)).await?;
+                run_index_git(
+                    repo,
+                    &["--no-replace-objects", "read-tree", &tree],
+                    3600,
+                    "select bulk deletion candidate",
+                    Some(&self.index),
+                )
+                .await?;
                 None
             } else {
                 super::hygiene::plan(
-                    repo, policy, excluded, &self.baseline.snapshot, cleanup,
-                    &self.admitted_large, deadline,
-                ).await?
+                    repo,
+                    policy,
+                    excluded,
+                    &self.baseline.snapshot,
+                    cleanup,
+                    &self.admitted_large,
+                    deadline,
+                )
+                .await?
             };
             if let Some(plan) = &plan {
                 // Index-side work happens FIRST: writing ignore rules before
@@ -1249,6 +1290,15 @@ impl Staging {
                     changed.insert(path.clone(), None);
                 }
             }
+            if let Some(missing) = bulk {
+                ensure!(
+                    changed.len() == missing.len()
+                        && missing.iter().all(|entry| {
+                            changed.get(entry.path.as_os_str().as_encoded_bytes()) == Some(&None)
+                        }),
+                    "private bulk deletion index differs from the admitted removals"
+                );
+            }
             let expected = StagedIntentSnapshot {
                 head: self.baseline.snapshot.head.clone(),
                 entries: candidate,
@@ -1349,12 +1399,17 @@ impl Staging {
             if let Some(missing) = bulk {
                 ensure!(epoch.deletion_only(), "bulk candidate contains new payload");
                 for entry in missing {
-                    ensure!(Instant::now() < deadline, "bulk deletion recheck deadline expired");
+                    ensure!(
+                        Instant::now() < deadline,
+                        "bulk deletion recheck deadline expired"
+                    );
                     // lstat distinguishes a returning dangling symlink from
                     // absence; permission/I/O failures are not deletions.
-                    ensure!(std::fs::symlink_metadata(repo.join(&entry.path))
-                        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound),
-                        EpochConflict::DeletionPathReturned);
+                    ensure!(
+                        std::fs::symlink_metadata(repo.join(&entry.path))
+                            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound),
+                        EpochConflict::DeletionPathReturned
+                    );
                 }
             }
             lock.install_index(repo, &self.index, &actual_index, deadline)
@@ -1891,7 +1946,10 @@ mod tests {
         // assertion here — `eligible()` must fail at 120 > 100 — encoded the
         // permanent-deferral bug this test now guards against.
         assert_eq!(policy.stage_batch_limit(), 100);
-        assert_eq!(policy.captured_deletion_limit(), SyncPolicy::MAX_BULK_DELETIONS);
+        assert_eq!(
+            policy.captured_deletion_limit(),
+            SyncPolicy::MAX_BULK_DELETIONS
+        );
         assert_eq!(policy.captured_stage_limit(), 10_000);
         epoch
             .eligible(root.path(), &policy, &BTreeSet::new())
@@ -2102,7 +2160,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(!pending, "a stale post-commit hook must not create follow-up work");
+        assert!(
+            !pending,
+            "a stale post-commit hook must not create follow-up work"
+        );
         assert_eq!(
             git(repo, &["show", "HEAD:file"], None)
                 .await

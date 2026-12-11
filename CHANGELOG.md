@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > is the canonical record.
 
 ## [Unreleased]
+
+### Fixed
+- Large tracked-deletion waves no longer use the small content batch limit. The daemon commits missing tracked paths separately, then gives pending additions and modifications a turn even if more removals remain. Existing staging, exclusions, ownership, and hooks still apply.
+
 ## [0.114.7] - 2026-12-10
 
 ### Fixed

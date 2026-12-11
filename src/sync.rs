@@ -4273,8 +4273,7 @@ async fn publish_backlog_after_index_deferral(
     Ok(Some(SyncOutcome::Blocked))
 }
 
-const BULK_DELETE_MIN: usize = 100;
-const BULK_DELETE_SUBJECT: &str = "auto: bulk deletion (";
+const BULK_DELETE_MIN: usize = 101;
 
 async fn stage_commit_and_push(
     svc: &GitService,
@@ -4314,12 +4313,10 @@ async fn stage_commit_and_push(
             // bulk commit, give content the next turn even if another full
             // deletion batch is already waiting (including after restart).
             let bulk_limit = policy.captured_deletion_limit().min(SyncPolicy::MAX_BULK_DELETIONS);
-            let missing: Vec<_> = if bulk_limit >= BULK_DELETE_MIN {
-                to_stage.iter().filter(|entry| baseline.can_bulk_delete(entry))
-                    .take(bulk_limit).collect()
-            } else {
-                Vec::new()
-            };
+            let missing: Vec<_> = to_stage.iter()
+                .filter(|entry| baseline.can_bulk_delete(entry))
+                .take(bulk_limit)
+                .collect();
             let bulk_ready = missing.len() >= BULK_DELETE_MIN;
             let yield_to_content = bulk_ready
                 && to_stage.iter().any(|entry| entry.status != dracon_git::types::FileStatus::Deleted)
@@ -4327,14 +4324,17 @@ async fn stage_commit_and_push(
             if bulk_ready && !yield_to_content {
                 let staging = staged_epoch::Staging::new(repo, baseline).await?;
                 eprintln!("📦 {} staging {} tracked removals as one deletion-only epoch", repo.display(), missing.len());
-                return staging.finish_bulk_deletion(repo, policy, ctx.excluded_dir_names, &missing, dry_run).await.map(Some).or_else(|err| {
-                    if staged_epoch::is_conflict(&err) {
-                        eprintln!("⏳ {} bulk deletion deferred; concurrent intent retained: {err:#}", repo.display());
+                return match staging
+                    .finish_bulk_deletion(repo, policy, ctx.excluded_dir_names, &missing, dry_run)
+                    .await
+                {
+                    Ok(epoch) => Ok(Some(epoch)),
+                    Err(error) if staged_epoch::is_conflict(&error) => {
+                        eprintln!("⏳ {} bulk deletion deferred; concurrent intent retained: {error:#}", repo.display());
                         Ok(None)
-                    } else {
-                        Err(err)
                     }
-                });
+                    Err(error) => Err(error),
+                };
             }
             // Classify gitlinks from the captured index, not an argv-sized
             // ls-tree invocation (which fails on repositories this large).
@@ -4389,7 +4389,9 @@ async fn stage_commit_and_push(
             // non-recursive index entries that drive the parent's submodule-
             // gitlink convergence); regular files fill the remainder. Deferred
             // entries stay dirty and are picked up by the next cycle.
-            let max_batch = policy.stage_batch_limit();
+            // Don't manufacture a staged index that the subsequent epoch
+            // would permanently refuse, including on an unlimited content turn.
+            let max_batch = policy.stage_batch_limit().min(policy.captured_stage_limit());
             let total_to_stage = regular_paths.len() + gitlink_paths.len();
             let (regular_paths, gitlink_paths) = if total_to_stage > max_batch {
                 eprintln!(
@@ -4605,7 +4607,10 @@ async fn stage_commit_and_push(
     // diff, or path argv to construct the subject. Generate it from the
     // verified index delta, including on a retry after a hook refusal.
     let msg = if epoch.deletion_only() && committed_entries.len() >= BULK_DELETE_MIN {
-        format!("{BULK_DELETE_SUBJECT}{} tracked paths)", committed_entries.len())
+        format!(
+            "auto: bulk deletion ({} tracked paths)",
+            committed_entries.len()
+        )
     } else {
         format_blast_radius(repo, inspect_task_transitions(repo).await)
     };
@@ -4795,7 +4800,11 @@ async fn stage_commit_and_push(
         let ahead = publication_ahead.unwrap_or(u64::MAX);
         match run_publication_actor(&mut *ctx, has_origin, ahead).await {
             Ok(PublicationRound {
-                report: PushReport::Attempted { ok: true, degraded: false },
+                report:
+                    PushReport::Attempted {
+                        ok: true,
+                        degraded: false,
+                    },
                 ..
             }) => {
                 if let Err(e) = crate::daemon::refresh_publish_upstream(repo, policy).await {
@@ -4824,7 +4833,12 @@ async fn stage_commit_and_push(
             // remote is still paused — same treatment (no success-
             // clear, no failure burn; pause memory retained).
             Ok(PublicationRound {
-                report: PushReport::Attempted { ok: true, degraded: true } | PushReport::AllPaused,
+                report:
+                    PushReport::Attempted {
+                        ok: true,
+                        degraded: true,
+                    }
+                    | PushReport::AllPaused,
                 ..
             }) => {
                 return Ok(Some(SyncOutcome::PushPaused));
@@ -4871,7 +4885,11 @@ async fn stage_commit_and_push(
                     crate::daemon::record_gate_failure_artifact(repo, &msg, Some(detail));
                 }
                 if destination_managed {
-                    crate::daemon::record_destination_push_failure(repo, failed_tip.as_deref(), &msg);
+                    crate::daemon::record_destination_push_failure(
+                        repo,
+                        failed_tip.as_deref(),
+                        &msg,
+                    );
                     return Ok(Some(SyncOutcome::PushPaused));
                 }
                 crate::daemon::record_push_failure(repo, failed_tip.as_deref(), &msg);
@@ -6568,7 +6586,11 @@ async fn handle_ahead_push(ctx: &mut SyncContext<'_>, svc: &GitService) -> Resul
         let has_origin = ctx.has_origin;
         match run_publication_actor(&mut *ctx, has_origin, ahead).await {
             Ok(PublicationRound {
-                report: PushReport::Attempted { ok: true, degraded: false },
+                report:
+                    PushReport::Attempted {
+                        ok: true,
+                        degraded: false,
+                    },
                 ..
             }) => {
                 crate::daemon::record_push_success(ctx.repo);
@@ -6585,7 +6607,12 @@ async fn handle_ahead_push(ctx: &mut SyncContext<'_>, svc: &GitService) -> Resul
             // so the caller maps it to PushPaused (retains activity
             // + frozen pause counters, no cooldown).
             Ok(PublicationRound {
-                report: PushReport::Attempted { ok: true, degraded: true } | PushReport::AllPaused,
+                report:
+                    PushReport::Attempted {
+                        ok: true,
+                        degraded: true,
+                    }
+                    | PushReport::AllPaused,
                 ..
             }) => {
                 return Ok(PushReport::AllPaused);
@@ -6658,7 +6685,11 @@ async fn handle_ahead_push(ctx: &mut SyncContext<'_>, svc: &GitService) -> Resul
                 // inside the helper still bounds it.
                 refresh_stale_upstream_ref(ctx.repo).await;
                 if destination_managed {
-                    crate::daemon::record_destination_push_failure(ctx.repo, failed_tip.as_deref(), &msg);
+                    crate::daemon::record_destination_push_failure(
+                        ctx.repo,
+                        failed_tip.as_deref(),
+                        &msg,
+                    );
                     return Ok(PushReport::AllPaused);
                 }
                 crate::daemon::record_push_failure(ctx.repo, failed_tip.as_deref(), &msg);
@@ -13284,43 +13315,88 @@ trusted_authors = ["test"]
         use std::{io::Write, process::Stdio};
         let repo = init_test_repo(tmp, "bulk-deletion-epoch");
         std::fs::create_dir(repo.join(".git/fixture-hooks")).unwrap();
-        assert!(git_cmd(&repo, &["config", "core.hooksPath", ".git/fixture-hooks"]).status.success());
+        assert!(
+            git_cmd(&repo, &["config", "core.hooksPath", ".git/fixture-hooks"])
+                .status
+                .success()
+        );
         std::fs::write(repo.join("keep.txt"), b"old contents\n").unwrap();
         assert!(git_cmd(&repo, &["add", "--", "keep.txt"]).status.success());
         let blob = String::from_utf8(git_cmd(&repo, &["rev-parse", ":keep.txt"]).stdout).unwrap();
-        let mut child = crate::git::git_cmd().current_dir(&repo)
+        let mut child = crate::git::git_cmd()
+            .current_dir(&repo)
             .args(["update-index", "-z", "--index-info"])
-            .stdin(Stdio::piped()).spawn().unwrap();
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
         let mut input = std::io::BufWriter::new(child.stdin.take().unwrap());
         for n in 0..count {
-            write!(input, "100644 {}\tarchive-set/volume-{:03}/chapter-{n:06}.txt\0", blob.trim(), n / 1000).unwrap();
+            write!(
+                input,
+                "100644 {}\tarchive-set/volume-{:03}/chapter-{n:06}.txt\0",
+                blob.trim(),
+                n / 1000
+            )
+            .unwrap();
         }
         input.flush().unwrap();
         drop(input);
         assert!(child.wait().unwrap().success());
-        assert!(git_cmd(&repo, &["config", "commit.gpgSign", "false"]).status.success());
+        assert!(git_cmd(&repo, &["config", "commit.gpgSign", "false"])
+            .status
+            .success());
         let base = git_cmd(&repo, &["commit", "-q", "-m", "base"]);
-        assert!(base.status.success(), "{}", String::from_utf8_lossy(&base.stderr));
-        let mut policy: SyncPolicy = toml::from_str(r#"
+        assert!(
+            base.status.success(),
+            "{}",
+            String::from_utf8_lossy(&base.stderr)
+        );
+        let mut policy: SyncPolicy = toml::from_str(
+            r#"
             auto_push = false
             auto_pull = false
             standard_files_auto = false
             build_artifact_cleanup = false
             max_stage_batch_files = 100
             stage_op_timeout_secs = 120
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         policy.watch_roots = vec![tmp.path().to_string_lossy().into_owned()];
         (repo, policy)
     }
 
     async fn bulk_fixture_sync(repo: &Path, policy: &SyncPolicy) -> Result<SyncOutcome> {
-        tokio::time::timeout(Duration::from_secs(150), sync_repo_with_ahead_since(
-            repo, policy, &BTreeSet::new(), 5, None, false, None, None, true,
-        )).await.expect("bounded real bulk epoch")
+        tokio::time::timeout(
+            Duration::from_secs(150),
+            sync_repo_with_ahead_since(
+                repo,
+                policy,
+                &BTreeSet::new(),
+                5,
+                None,
+                false,
+                None,
+                None,
+                true,
+            ),
+        )
+        .await
+        .expect("bounded real bulk epoch")
     }
 
     fn bulk_fixture_delta(repo: &Path) -> (usize, usize, usize) {
-        let delta = git_cmd(repo, &["diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", "HEAD"]);
+        let delta = git_cmd(
+            repo,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-status",
+                "--no-renames",
+                "-r",
+                "HEAD",
+            ],
+        );
         assert!(delta.status.success());
         let (mut deletes, mut adds, mut edits) = (0, 0, 0);
         for line in String::from_utf8(delta.stdout).unwrap().lines() {
@@ -13343,12 +13419,27 @@ trusted_authors = ["test"]
         std::fs::write(repo.join("keep.txt"), b"edited writer payload\n").unwrap();
         bulk_fixture_sync(&repo, &policy).await.unwrap();
         assert_eq!(bulk_fixture_delta(&repo), (100_000, 0, 0));
-        assert_eq!(git_cmd(&repo, &["show", "HEAD:keep.txt"]).stdout, b"old contents\n");
+        assert_eq!(
+            git_cmd(&repo, &["show", "HEAD:keep.txt"]).stdout,
+            b"old contents\n"
+        );
         assert!(repo.join("new.txt").is_file());
-        assert!(git_cmd(&repo, &["cat-file", "-e", "HEAD:archive-set/volume-100/chapter-100000.txt"]).status.success());
+        assert!(git_cmd(
+            &repo,
+            &[
+                "cat-file",
+                "-e",
+                "HEAD:archive-set/volume-100/chapter-100000.txt"
+            ]
+        )
+        .status
+        .success());
         bulk_fixture_sync(&repo, &policy).await.unwrap();
         assert_eq!(bulk_fixture_delta(&repo), (0, 1, 1));
-        assert_eq!(git_cmd(&repo, &["show", "HEAD:new.txt"]).stdout, b"new writer payload\n");
+        assert_eq!(
+            git_cmd(&repo, &["show", "HEAD:new.txt"]).stdout,
+            b"new writer payload\n"
+        );
     }
 
     #[tokio::test]
@@ -13363,6 +13454,37 @@ trusted_authors = ["test"]
         assert_eq!(bulk_fixture_delta(&repo), (0, 1, 0));
         bulk_fixture_sync(&repo, &policy).await.unwrap();
         assert_eq!(bulk_fixture_delta(&repo), (220, 0, 0));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bulk_deletion_obeys_hooks_and_retries_exact_staged_intent() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, policy) = bulk_deletion_fixture(&tmp, 10_001);
+        let hook = repo.join(".git/fixture-hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let parent = git_cmd(&repo, &["rev-parse", "HEAD"]).stdout;
+        let error = bulk_fixture_sync(&repo, &policy).await.unwrap_err();
+        assert!(format!("{error:#}").contains("pre-commit"), "{error:#}");
+        assert_eq!(git_cmd(&repo, &["rev-parse", "HEAD"]).stdout, parent);
+        assert_eq!(
+            git_cmd(&repo, &["diff", "--cached", "--name-only", "-z"])
+                .stdout
+                .iter()
+                .filter(|&&b| b == 0)
+                .count(),
+            10_001
+        );
+        assert!(!repo.join(".git/index.lock").exists());
+        std::fs::write(repo.join("later.txt"), b"not part of the staged epoch\n").unwrap();
+        std::fs::remove_file(hook).unwrap();
+        bulk_fixture_sync(&repo, &policy).await.unwrap();
+        assert_eq!(bulk_fixture_delta(&repo), (10_001, 0, 0));
+        assert!(!git_cmd(&repo, &["cat-file", "-e", "HEAD:later.txt"])
+            .status
+            .success());
     }
 
     #[tokio::test]

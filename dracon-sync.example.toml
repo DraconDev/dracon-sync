@@ -268,6 +268,9 @@ max_stage_file_bytes = 104857600
 
 # Optional file-count batch limit. 0 keeps related changes together without
 # an artificial count cap; positive values deliberately enable smaller batches.
+# A large wave of missing tracked paths is handled separately: one bounded
+# deletion-only epoch (up to 150,000 paths by default), then a content turn.
+# An explicit max_captured_staged_files also bounds deletion epochs.
 # Size/publication limits, hooks, ownership and operation deadlines still apply.
 max_stage_batch_files = 0
 
