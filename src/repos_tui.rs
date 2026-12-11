@@ -195,6 +195,18 @@ impl App {
         self.last_error = None;
     }
 
+    fn invalidate_observation(&mut self) {
+        self.view.fleet.mode = "unobserved".into();
+        self.view.fleet.memory = None;
+        self.view.fleet.publishers = None;
+        self.view.fleet.stuck = 0;
+        for row in &mut self.view.rows {
+            row.state = State::Unknown;
+            row.phase = "stale evidence";
+            row.age = None;
+        }
+    }
+
     fn select(&mut self, index: Option<usize>) {
         self.list.select(index);
         let path = index
@@ -314,8 +326,16 @@ async fn event_loop(
                 next = Instant::now() + REFRESH;
                 match result {
                     Ok(Ok(snapshot)) => app.apply(snapshot),
-                    Ok(Err(error)) => { app.last_error = Some(safe_text(&error.to_string())); next += REFRESH; }
-                    Err(_) => { app.last_error = Some("observation deadline exceeded".into()); next += REFRESH; }
+                    Ok(Err(error)) => {
+                        app.invalidate_observation();
+                        app.last_error = Some(safe_text(&error.to_string()));
+                        next += REFRESH;
+                    }
+                    Err(_) => {
+                        app.invalidate_observation();
+                        app.last_error = Some("observation deadline exceeded".into());
+                        next += REFRESH;
+                    }
                 }
             }
             _ = poll.tick() => {
