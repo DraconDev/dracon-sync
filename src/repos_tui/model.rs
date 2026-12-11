@@ -9,6 +9,7 @@ use crate::daemon::{
 use anyhow::{ensure, Context, Result};
 use futures::StreamExt;
 use std::{
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::Output,
     thread,
@@ -93,6 +94,10 @@ pub(super) fn name(path: &Path) -> &str {
 }
 
 async fn git(repo: &Path, args: &[&str]) -> Result<Output> {
+    git_with_index(repo, None, args).await
+}
+
+async fn git_with_index(repo: &Path, index: Option<&Path>, args: &[&str]) -> Result<Output> {
     let mut cmd = crate::policy::tokio_git_command();
     // The monitor must observe the discovered checkout, not an ambient
     // GIT_DIR/GIT_INDEX_FILE/alternate-object override inherited by the CLI.
@@ -101,22 +106,30 @@ async fn git(repo: &Path, args: &[&str]) -> Result<Output> {
             cmd.env_remove(name);
         }
     }
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
     cmd.current_dir(repo)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_TERMINAL_PROMPT", "0")
         .args([
             "--no-optional-locks",
             "--no-replace-objects",
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            "core.splitIndex=false",
+            "-c",
+            "core.untrackedCache=false",
         ])
         .args(args);
     crate::git::run_command_captured_output(cmd.into_tokio(), 8, "monitor git probe", None).await
 }
 
-async fn count_paths(repo: &Path, args: &[&str]) -> Result<usize> {
-    let output = git(repo, args).await?;
+async fn count_paths(repo: &Path, index: &Path, args: &[&str]) -> Result<usize> {
+    let output = git_with_index(repo, Some(index), args).await?;
     ensure!(
         output.status.success(),
         "{} failed ({})",
@@ -130,31 +143,63 @@ async fn count_paths(repo: &Path, args: &[&str]) -> Result<usize> {
     Ok(output.stdout.iter().filter(|&&b| b == 0).count())
 }
 
-async fn verify_checkout(repo: &Path) -> Result<()> {
-    let output = git(repo, &["rev-parse", "--show-toplevel"]).await?;
+async fn checkout_index(repo: &Path) -> Result<PathBuf> {
+    let output = git(repo, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "index"]).await?;
     ensure!(output.status.success(), "cannot resolve checkout root");
-    let resolved = std::str::from_utf8(&output.stdout)?.trim_end();
-    ensure!(
-        Path::new(resolved).canonicalize()? == repo.canonicalize()?,
-        "Git resolved a different checkout"
-    );
-    Ok(())
+    let mut paths = std::str::from_utf8(&output.stdout)?.lines();
+    let root = paths.next().context("missing checkout root")?;
+    let index = Path::new(paths.next().context("missing index path")?);
+    ensure!(paths.next().is_none() && index.is_absolute() && Path::new(root).canonicalize()? == repo.canonicalize()?, "Git resolved a different checkout");
+    Ok(index.to_owned())
+}
+
+// Git may freshen shared-index mtimes even with optional locks disabled.
+// Validate an immutable private copy before passing it to Git; libgit2's
+// standalone index reader refuses split/sparse mandatory extensions without
+// visiting shared indexes. Never point an index-reading command at live state.
+fn capture_index(path: &Path) -> Result<tempfile::TempDir> {
+    const LIMIT: u64 = 32 * 1024 * 1024;
+    let scratch = tempfile::Builder::new().prefix("dracon-repos-index-").tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(scratch),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file() && metadata.len() <= LIMIT, "index is not a bounded regular file");
+    let mut data = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut data)?;
+    ensure!(data.len() as u64 <= LIMIT, "index exceeds monitor budget");
+    let copy = scratch.path().join("index");
+    std::fs::File::create(&copy)?.write_all(&data)?;
+    git2::Index::open(&copy).context("unsupported or unreadable index; worktree not probed")?;
+    Ok(scratch)
 }
 
 async fn inspect(repo: &Path) -> Result<GitObservation> {
-    verify_checkout(repo).await?;
+    let source_index = checkout_index(repo).await?;
+    let scratch = capture_index(&source_index)?;
+    let index = scratch.path().join("index");
     // diff-files without patches/rename detection relies on the index stat
     // cache. It deliberately does not refresh the index or run clean filters.
     // This may overcount stat-only churn, so the UI labels it accordingly.
     let modified = count_paths(
         repo,
+        &index,
         &[
             "diff-files",
             "--name-only",
             "--no-renames",
             "--no-ext-diff",
             "--no-textconv",
-            "--ignore-submodules=dirty",
+            "--ignore-submodules=all",
             "-z",
             "--",
         ],
@@ -162,6 +207,7 @@ async fn inspect(repo: &Path) -> Result<GitObservation> {
     .await?;
     let staged = count_paths(
         repo,
+        &index,
         &[
             "diff",
             "--cached",
@@ -175,8 +221,7 @@ async fn inspect(repo: &Path) -> Result<GitObservation> {
         ],
     )
     .await?;
-    let untracked =
-        count_paths(repo, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
+    let untracked = count_paths(repo, &index, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
     let branch = git(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
     ensure!(
         branch.status.success() || branch.status.code() == Some(1),

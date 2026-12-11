@@ -117,6 +117,10 @@ def run(binary):
         policy = root / "policy.toml"
         policy.write_text(f"watch_roots = [{json.dumps(str(watched))}]\n")
         env["DRACON_SYNC_POLICY"] = str(policy)
+        # The monitor must ignore caller Git overrides and inspect the
+        # discovered checkout itself rather than an unrelated repository.
+        env["GIT_DIR"] = str(root / "unrelated.git")
+        env["GIT_INDEX_FILE"] = str(root / "unrelated-index")
         freeze = home / ".dracon/dracon-sync.freeze"
         freeze.parent.mkdir()
         freeze.write_text("expired marker must be left in place\n")
@@ -146,6 +150,10 @@ def run(binary):
         no_tty = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         assert no_tty.returncode != 0 and b"--table" in no_tty.stderr and b"--json" in no_tty.stderr
         assert b"\x1b[?1049h" not in no_tty.stdout
+        # Explicit report modes retain their historical ambient Git behavior;
+        # test them with the fixture's normal environment separately.
+        env.pop("GIT_DIR", None)
+        env.pop("GIT_INDEX_FILE", None)
         table = subprocess.check_output([*command, "--table"], env=env, timeout=30)
         assert b"fixture-repository" in table and b"\x1b[?1049h" not in table
         report = json.loads(subprocess.check_output([*command, "--json"], env=env, timeout=30))
