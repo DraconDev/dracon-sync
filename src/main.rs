@@ -20,6 +20,7 @@ mod policy;
 mod print;
 mod release;
 mod report;
+mod repos_tui;
 mod role;
 mod runtime_env;
 mod secrets;
@@ -300,6 +301,9 @@ enum Command {
         /// results; use this flag when a full refresh is specifically needed.
         #[arg(long)]
         deep: bool,
+        /// Use the legacy noninteractive table instead of the live TUI.
+        #[arg(long)]
+        table: bool,
     },
     /// Check daemon health (policy valid, daemon responsive, repos healthy).
     Health {
@@ -1329,6 +1333,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
             summary,
             summary_by_severity,
             deep,
+            table,
         } => {
             let filter = if only_concern {
                 RepoFilter::Concern
@@ -1337,21 +1342,39 @@ async fn run_cli(cli: Cli) -> Result<()> {
             } else {
                 RepoFilter::All
             };
-            run_repos_report(
-                &policy_path,
-                filter,
-                json,
-                &sort,
-                filter_name.as_deref(),
-                full_path,
-                legend,
-                layout.as_deref(),
-                summary,
-                summary_by_severity,
-                deep,
-                repo_name.as_deref(),
-            )
-            .await?;
+            let legacy_render = table
+                || json
+                || legend
+                || layout.is_some()
+                || summary
+                || summary_by_severity
+                || deep;
+            if !legacy_render {
+                repos_tui::run(
+                    repo_name.as_deref(),
+                    only_concern,
+                    only_warn,
+                    filter_name.as_deref(),
+                    &sort,
+                )
+                .await?;
+            } else {
+                run_repos_report(
+                    &policy_path,
+                    filter,
+                    json,
+                    &sort,
+                    filter_name.as_deref(),
+                    full_path,
+                    legend,
+                    layout.as_deref(),
+                    summary,
+                    summary_by_severity,
+                    deep,
+                    repo_name.as_deref(),
+                )
+                .await?;
+            }
         }
         Command::Repair { cmd } => match cmd {
             RepairCommands::Concerns {
