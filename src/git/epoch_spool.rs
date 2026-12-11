@@ -243,6 +243,31 @@ pub(crate) async fn sweep_epoch_spools(
     (candidates.len(), bytes)
 }
 
+fn is_spool_name(name: &str) -> bool {
+    ["dracon-staging-", "dracon-epoch-message-"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// The monitor needs an error instead of a misleading zero or partial total.
+/// Unlike reclamation, this only reads directory entries and file metadata.
+pub(crate) fn monitor_spool_inventory(gitdir: &Path, max_age_secs: u64) -> Result<(usize, u64)> {
+    let floor = std::time::Duration::from_secs(if max_age_secs == 0 { 3600 } else { max_age_secs });
+    let mut total = (0usize, 0u64);
+    for entry in std::fs::read_dir(gitdir)? {
+        let entry = entry?;
+        if !entry.file_name().to_str().is_some_and(is_spool_name) {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(entry.path())?;
+        if meta.is_dir() && meta.modified()?.elapsed().is_ok_and(|age| age >= floor) {
+            total.0 += 1;
+            total.1 = total.1.saturating_add(directory_bytes(&entry.path())?);
+        }
+    }
+    Ok(total)
+}
+
 fn spool_candidates(gitdir: &Path, floor: std::time::Duration) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(gitdir) else {
         return Vec::new();
@@ -252,10 +277,7 @@ fn spool_candidates(gitdir: &Path, floor: std::time::Duration) -> Vec<PathBuf> {
         .filter_map(|entry| {
             let name = entry.file_name();
             let name = name.to_str()?;
-            if !["dracon-staging-", "dracon-epoch-message-"]
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
-            {
+            if !is_spool_name(name) {
                 return None;
             }
             let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
