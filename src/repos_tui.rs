@@ -103,7 +103,7 @@ mod safety_tests {
     fn terminal_observations_strip_controls_bidi_and_are_bounded() {
         let value = format!("ok\u{1b}[31m\u{202e}danger{}", "x".repeat(600));
         let safe = safe_text(&value);
-        assert_eq!(safe, format!("ok[31mdanger{}", "x".repeat(489)));
+        assert_eq!(safe, format!("ok[31mdanger{}", "x".repeat(488)));
         assert!(safe.chars().all(|c| !c.is_control()));
         assert!(safe.chars().count() <= 500);
     }
