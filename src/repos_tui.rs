@@ -86,6 +86,7 @@ struct App {
     refresh_requested: bool,
     spool: Option<((usize, u64), Instant)>,
     spool_error: bool,
+    seen_pushes: HashMap<PathBuf, crate::daemon::push_history::Observation>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -134,7 +135,15 @@ impl App {
             .iter()
             .map(|r| (&r.path, r))
             .collect::<HashMap<_, _>>();
+        let paths: std::collections::HashSet<_> = next.rows.iter().map(|r| &r.path).collect();
+        self.seen_pushes.retain(|path, _| paths.contains(path));
         for row in &next.rows {
+            let new_push = row.push.as_ref().filter(|push| {
+                self.seen_pushes.get(&row.path).is_none_or(|old| old.attempted_at <= push.attempted_at && old != *push)
+            });
+            if let Some(push) = new_push {
+                self.seen_pushes.insert(row.path.clone(), push.clone());
+            }
             let Some(before) = old.get(&row.path) else {
                 continue;
             };
@@ -149,34 +158,25 @@ impl App {
             };
             if let (Some(a), Some(b)) = (&before.git, &row.git) {
                 if b.tip.is_some() && a.tip != b.tip {
-                    add("COMMIT", format!("HEAD advanced/changed: {}", b.subject));
+                    add("HEAD CHANGED", b.subject.clone());
                 }
             }
-            if let Some(push) = row
-                .push
-                .as_ref()
-                .filter(|p| before.push.as_ref() != Some(*p))
-            {
+            if let Some(push) = new_push {
                 add(
                     if push.succeeded {
-                        "PUBLISHED"
+                        "PUSH OK"
                     } else {
                         "PUSH FAILED"
                     },
                     "daemon recorded a push attempt".into(),
                 );
             }
-            if (before.concern.is_some()
-                || matches!(
-                    before.state,
-                    State::Queued | State::Retrying | State::Pending | State::Publishing
-                ))
-                && row.concern.is_none()
-                && row.git.is_some()
-                && row.state == State::Clean
-            {
-                add("RESOLVED", "checkout is now up to date".into());
-            } else if row.concern.is_some() && row.concern != before.concern {
+            if let (Some(before), Some(after)) = (&before.git, &row.git) {
+                if before.branch == after.branch && before.upstream == after.upstream && before.has_local_work() && after.is_aligned() {
+                    add("RESOLVED", "worktree and tracked upstream now align".into());
+                }
+            }
+            if row.concern.is_some() && row.concern != before.concern {
                 add("REVIEW", "new current concern; see details".into());
             }
             if row.state != before.state
@@ -443,30 +443,22 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let f = &app.view.fleet;
     let rows = &app.view.rows;
     let count = |state| rows.iter().filter(|r| r.state == state).count();
-    let mem = match f.memory {
+    let now = crate::policy::timestamp_secs();
+    let current = app.view.scheduler_current(now);
+    let mem = match f.memory.filter(|_| current) {
         Some(true) => "held",
         Some(false) => "open",
         None => "unknown",
     };
-    let publication = f.publishers.map_or_else(
+    let publication = f.publishers.filter(|_| current).map_or_else(
         || "unknown".into(),
         |(active, queued)| format!("{active} active / {queued} waiting"),
     );
-    let spool = f.spool.map_or_else(
-        || "unknown".into(),
-        |(dirs, bytes)| {
-            format!(
-                "{dirs} / {}{}",
-                crate::git::human_bytes(bytes),
-                if bytes >= crate::SPOOL_BACKLOG_ALERT_BYTES {
-                    " !"
-                } else {
-                    ""
-                }
-            )
-        },
-    );
-    let now = crate::policy::timestamp_secs();
+    let spool = if app.spool_error {
+        "unavailable".into()
+    } else {
+        app.spool.map_or_else(|| "unknown".into(), |((dirs, bytes), at)| format!("{dirs} / {}{} ({})", crate::git::human_bytes(bytes), if bytes >= crate::SPOOL_BACKLOG_ALERT_BYTES { " !" } else { "" }, age(at.elapsed().as_secs())))
+    };
     let freshness = if app.view.sampled == 0 {
         "Loading repository observations".into()
     } else {
@@ -484,13 +476,10 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .last_error
         .as_ref()
         .map_or(freshness.clone(), |error| format!("{freshness} · {error}"));
-    let mode = if f.mode.is_empty() {
-        "unobserved"
-    } else {
-        &f.mode
-    };
+    let mode = if current { &f.mode } else { "unobserved" };
+    let pause = if app.view.pause_requested && now.checked_sub(app.view.sampled).is_some_and(|age| age <= model::VIEW_FRESH_SECS) { " · pause requested" } else { "" };
     let text = vec![
-        Line::from(vec![Span::styled(" dracon-sync ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)), Span::raw(format!("· {} · {} watched / {} shown · {} clean · {} queued · {} review · {} incomplete", safe_text(mode), f.inspected, rows.len(), count(State::Clean), count(State::Queued), rows.iter().filter(|r| r.concern.is_some()).count(), f.incomplete))]),
+        Line::from(vec![Span::styled(" dracon-sync ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)), Span::raw(format!("· {} · {} watched / {} shown · {} clean · {} queued · {} review · {} incomplete", format!("{mode}{pause}"), f.inspected, rows.len(), count(State::Clean), count(State::Queued), rows.iter().filter(|r| r.concern.is_some()).count(), f.incomplete))]),
         Line::from(format!(" memory {mem} | publication {publication} | aged spools {spool} | {} recorded push holds", f.stuck)),
         Line::from(format!(" {sample}{}", if app.refreshing { " · refreshing" } else { "" })),
     ];
