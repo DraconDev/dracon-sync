@@ -46,7 +46,7 @@ impl std::fmt::Display for EpochConflict {
             Self::IndexChanged => {
                 "epoch index or parent changed; actual staged/worktree data retained"
             }
-            Self::DeletionPathReturned => "bulk deletion path no longer provably absent"
+            Self::DeletionPathReturned => "bulk deletion path no longer provably absent",
         })
     }
 }
@@ -252,7 +252,10 @@ impl Epoch {
             "--no-replace-objects", "diff-tree", "--no-commit-id", "--name-status",
             "--no-renames", "-r", "-z", oid,
         ], None).await?;
-        let mut records = output.stdout.split_terminator_nul();
+        let Some(records) = output.stdout.strip_suffix(&[0]) else {
+            return Ok(false);
+        };
+        let mut records = records.split(|byte| *byte == 0);
         let mut count = 0;
         while let Some(kind) = records.next() {
             if kind != b"D" || records.next().is_none_or(|path| path.is_empty()) {
@@ -1888,22 +1891,21 @@ mod tests {
         // assertion here — `eligible()` must fail at 120 > 100 — encoded the
         // permanent-deferral bug this test now guards against.
         assert_eq!(policy.stage_batch_limit(), 100);
-        // `SyncPolicy::default()` leaves the captured-intent bound at 0
-        // (unlimited); the TOML default is 10_000. Set it explicitly so this
-        // test states the value it depends on.
-        policy.max_captured_staged_files = 10_000;
+        assert_eq!(policy.captured_deletion_limit(), SyncPolicy::MAX_BULK_DELETIONS);
         assert_eq!(policy.captured_stage_limit(), 10_000);
         epoch
             .eligible(root.path(), &policy, &BTreeSet::new())
             .await
             .unwrap();
         // The captured-intent bound still exists; it is just its own knob.
-        policy.max_captured_staged_files = 100;
+        policy.max_captured_staged_files = Some(100);
+        assert_eq!(policy.captured_deletion_limit(), 100);
         assert!(epoch
             .eligible(root.path(), &policy, &BTreeSet::new())
             .await
             .is_err());
-        policy.max_captured_staged_files = 0;
+        policy.max_captured_staged_files = Some(0);
+        assert_eq!(policy.captured_deletion_limit(), usize::MAX);
         assert_eq!(policy.captured_stage_limit(), usize::MAX);
         policy.max_stage_file_bytes = 1;
         assert!(
@@ -1972,8 +1974,7 @@ mod tests {
         // The operator's real configuration: daemon batch 100.
         policy.max_stage_batch_files = 100;
         assert_eq!(policy.stage_batch_limit(), 100);
-        // The TOML default for the captured-intent bound.
-        policy.max_captured_staged_files = 10_000;
+        // The default for a captured mixed/content epoch.
         assert_eq!(policy.captured_stage_limit(), 10_000);
 
         // 127 > 100 no longer refuses: captured intent is one atomic unit.
@@ -1983,7 +1984,7 @@ mod tests {
             .expect("127 already-staged small files must not be refused forever");
 
         // The captured-intent ceiling still bounds tree materialization.
-        policy.max_captured_staged_files = 126;
+        policy.max_captured_staged_files = Some(126);
         assert!(
             epoch
                 .eligible(root.path(), &policy, &BTreeSet::new())
@@ -1993,7 +1994,7 @@ mod tests {
         );
 
         // And per-file guards are unaffected by the count change.
-        policy.max_captured_staged_files = 10_000;
+        policy.max_captured_staged_files = None;
         policy.max_stage_file_bytes = 1;
         assert!(
             epoch
