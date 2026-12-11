@@ -139,7 +139,9 @@ impl App {
         self.seen_pushes.retain(|path, _| paths.contains(path));
         for row in &next.rows {
             let new_push = row.push.as_ref().filter(|push| {
-                self.seen_pushes.get(&row.path).is_none_or(|old| old.attempted_at <= push.attempted_at && old != *push)
+                self.seen_pushes
+                    .get(&row.path)
+                    .is_none_or(|old| old.attempted_at <= push.attempted_at && old != *push)
             });
             if let Some(push) = new_push {
                 self.seen_pushes.insert(row.path.clone(), push.clone());
@@ -172,7 +174,11 @@ impl App {
                 );
             }
             if let (Some(before), Some(after)) = (&before.git, &row.git) {
-                if before.branch == after.branch && before.upstream == after.upstream && before.has_local_work() && after.is_aligned() {
+                if before.branch == after.branch
+                    && before.upstream == after.upstream
+                    && before.has_local_work()
+                    && after.is_aligned()
+                {
                     add("RESOLVED", "worktree and tracked upstream now align".into());
                 }
             }
@@ -295,7 +301,9 @@ pub(crate) async fn run(opts: Options) -> Result<()> {
 }
 
 async fn stop<T: Send + 'static>(job: &mut Observer<T>) {
-    if let Some(job) = job { job.stop().await; }
+    if let Some(job) = job {
+        job.stop().await;
+    }
 }
 
 async fn event_loop(
@@ -324,10 +332,16 @@ async fn event_loop(
             let opts = opts.clone();
             *inventory = Some(model::Job::start(move || model::inventory(opts))?);
         }
-        if observation.as_mut().is_some_and(|job| job.expire(ROW_BUDGET)) {
+        if observation
+            .as_mut()
+            .is_some_and(|job| job.expire(ROW_BUDGET))
+        {
             app.last_error = Some("repository observation timed out".into());
         }
-        if inventory.as_mut().is_some_and(|job| job.expire(SPOOL_BUDGET)) {
+        if inventory
+            .as_mut()
+            .is_some_and(|job| job.expire(SPOOL_BUDGET))
+        {
             app.spool_error = true;
         }
         terminal.draw(|frame| draw(frame, &mut app, opts.full_path))?;
@@ -457,7 +471,21 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let spool = if app.spool_error {
         "unavailable".into()
     } else {
-        app.spool.map_or_else(|| "unknown".into(), |((dirs, bytes), at)| format!("{dirs} / {}{} ({})", crate::git::human_bytes(bytes), if bytes >= crate::SPOOL_BACKLOG_ALERT_BYTES { " !" } else { "" }, age(at.elapsed().as_secs())))
+        app.spool.map_or_else(
+            || "unknown".into(),
+            |((dirs, bytes), at)| {
+                format!(
+                    "{dirs} / {}{} ({})",
+                    crate::git::human_bytes(bytes),
+                    if bytes >= crate::SPOOL_BACKLOG_ALERT_BYTES {
+                        " !"
+                    } else {
+                        ""
+                    },
+                    age(at.elapsed().as_secs())
+                )
+            },
+        )
     };
     let freshness = if app.view.sampled == 0 {
         "Loading repository observations".into()
@@ -477,7 +505,15 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .as_ref()
         .map_or(freshness.clone(), |error| format!("{freshness} · {error}"));
     let mode = if current { &f.mode } else { "unobserved" };
-    let pause = if app.view.pause_requested && now.checked_sub(app.view.sampled).is_some_and(|age| age <= model::VIEW_FRESH_SECS) { " · pause requested" } else { "" };
+    let pause = if app.view.pause_requested
+        && now
+            .checked_sub(app.view.sampled)
+            .is_some_and(|age| age <= model::VIEW_FRESH_SECS)
+    {
+        " · pause requested"
+    } else {
+        ""
+    };
     let text = vec![
         Line::from(vec![Span::styled(" dracon-sync ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)), Span::raw(format!("· {} · {} watched / {} shown · {} clean · {} queued · {} review · {} incomplete", format!("{mode}{pause}"), f.inspected, rows.len(), count(State::Clean), count(State::Queued), rows.iter().filter(|r| r.concern.is_some()).count(), f.incomplete))]),
         Line::from(format!(" memory {mem} | publication {publication} | aged spools {spool} | {} recorded push holds", f.stuck)),

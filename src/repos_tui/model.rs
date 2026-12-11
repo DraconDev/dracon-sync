@@ -29,7 +29,10 @@ pub(super) const VIEW_FRESH_SECS: u64 = 30;
 
 impl Snapshot {
     pub fn scheduler_current(&self, now: u64) -> bool {
-        self.scheduler_at.is_some_and(|at| now.checked_sub(at).is_some_and(|age| age <= scheduler_evidence::FRESH_SECS))
+        self.scheduler_at.is_some_and(|at| {
+            now.checked_sub(at)
+                .is_some_and(|age| age <= scheduler_evidence::FRESH_SECS)
+        })
     }
 }
 
@@ -85,7 +88,19 @@ pub(super) struct Row {
 
 impl Row {
     pub fn activity_at(&self, scheduler_current: bool) -> (State, &'static str, Option<u64>) {
-        if !scheduler_current && matches!(self.state, State::Queued | State::Working | State::Publishing | State::Retrying | State::Paused | State::Pending | State::Blocked) && self.phase != "operator review" {
+        if !scheduler_current
+            && matches!(
+                self.state,
+                State::Queued
+                    | State::Working
+                    | State::Publishing
+                    | State::Retrying
+                    | State::Paused
+                    | State::Pending
+                    | State::Blocked
+            )
+            && self.phase != "operator review"
+        {
             (State::Unknown, "no fresh scheduler evidence", None)
         } else {
             (self.state, self.phase, self.age)
@@ -112,7 +127,10 @@ impl GitObservation {
     }
 
     pub fn has_local_work(&self) -> bool {
-        self.modified > 0 || self.staged > 0 || self.untracked > 0 || self.delta.is_some_and(|delta| delta != (0, 0))
+        self.modified > 0
+            || self.staged > 0
+            || self.untracked > 0
+            || self.delta.is_some_and(|delta| delta != (0, 0))
     }
 }
 
@@ -487,7 +505,8 @@ pub(super) async fn inventory(opts: Options) -> Result<(usize, u64)> {
     let mut total = (0usize, 0u64);
     let mut seen = std::collections::HashSet::new();
     for repo in repos {
-        let gitdir = crate::git::path_gitdir(&repo).context("cannot resolve watched Git directory")?;
+        let gitdir =
+            crate::git::path_gitdir(&repo).context("cannot resolve watched Git directory")?;
         if seen.insert(gitdir.clone()) {
             let (dirs, bytes) = crate::git::monitor_spool_inventory(&gitdir, floor)?;
             total.0 = total.0.saturating_add(dirs);
