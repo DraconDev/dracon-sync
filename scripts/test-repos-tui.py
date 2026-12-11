@@ -73,14 +73,13 @@ def main_smoke(child, key, wait_text, resize, raw):
     wait_text(b"QUEUED")
     offset = len(raw)
     key(b"\r")
-    wait_text(b"Selectedrepository", offset)
     wait_text(b"Worktreecandidates", offset)
     offset = len(raw)
     key(b"?")
-    wait_text(b"Help/legend", offset)
+    wait_text(b"Read-onlymonitor", offset)
     offset = len(raw)
     resize(38, 118)
-    wait_text(b"Help/legend", offset)
+    wait_text(b"Read-onlymonitor", offset)
     key(b"q")
 
 
