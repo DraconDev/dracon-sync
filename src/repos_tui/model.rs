@@ -113,12 +113,28 @@ pub(super) struct GitObservation {
     pub branch: String,
     pub upstream: Option<String>,
     pub delta: Option<(usize, usize)>,
+    /// Committable worktree modifications (excluded/oversized paths removed),
+    /// matching the one-shot report's MODIFIED column.
     pub modified: usize,
     pub staged: usize,
     pub untracked: usize,
+    /// Dirty entries the daemon will not commit by policy (or oversized
+    /// worktree edits), matching the report's EXCLUDED column.
+    pub excluded: usize,
     pub tip: Option<String>,
     pub committed_at: u64,
+    pub author: String,
     pub subject: String,
+    pub commits: [usize; 3],
+    pub git_size_bytes: Option<u64>,
+    /// True when submodule gitdirs exist but their bytes were not measured
+    /// on this lightweight path (rendered as `own+?`, like the report).
+    pub has_modules: bool,
+    pub owner: Option<String>,
+    pub push_legs: Vec<String>,
+    pub push_forges: Vec<String>,
+    pub nested: bool,
+    pub private: Option<bool>,
 }
 
 impl GitObservation {
@@ -175,7 +191,7 @@ async fn git_with_index(repo: &Path, index: Option<&Path>, args: &[&str]) -> Res
     crate::git::run_command_captured_output(cmd.into_tokio(), 8, "monitor git probe", None).await
 }
 
-async fn count_paths(repo: &Path, index: &Path, args: &[&str]) -> Result<usize> {
+async fn list_paths(repo: &Path, index: &Path, args: &[&str]) -> Result<Vec<PathBuf>> {
     let output = git_with_index(repo, Some(index), args).await?;
     ensure!(
         output.status.success(),
@@ -187,7 +203,50 @@ async fn count_paths(repo: &Path, index: &Path, args: &[&str]) -> Result<usize> 
         output.stdout.is_empty() || output.stdout.ends_with(&[0]),
         "incomplete path observation"
     );
-    Ok(output.stdout.iter().filter(|&&b| b == 0).count())
+    Ok(output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| PathBuf::from(String::from_utf8_lossy(part).into_owned()))
+        .collect())
+}
+
+fn parse_count_objects(stdout: &[u8]) -> Option<u64> {
+    let mut loose = 0u64;
+    let mut pack = 0u64;
+    let mut garbage = 0u64;
+    let mut saw_pack = false;
+    for line in String::from_utf8_lossy(stdout).lines() {
+        if let Some(rest) = line.strip_prefix("size:") {
+            loose = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("size-pack:") {
+            pack = rest.trim().parse().unwrap_or(0);
+            saw_pack = true;
+        } else if let Some(rest) = line.strip_prefix("size-garbage:") {
+            garbage = rest.trim().parse().unwrap_or(0);
+        }
+    }
+    saw_pack.then_some((loose + pack + garbage) * 1024)
+}
+
+async fn has_codeberg_tracking(repo: &Path, branch: &str) -> bool {
+    let mut candidates = vec![branch];
+    if branch != "main" {
+        candidates.push("main");
+    }
+    for candidate in candidates {
+        if !crate::git::is_safe_branch_name(candidate) {
+            continue;
+        }
+        let reference = format!("refs/remotes/codeberg/{candidate}");
+        if git(repo, &["rev-parse", "--verify", "-q", &reference])
+            .await
+            .is_ok_and(|out| out.status.success())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 async fn checkout_index(repo: &Path) -> Result<PathBuf> {
