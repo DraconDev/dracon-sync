@@ -39,6 +39,28 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
+pub(crate) mod first_commit;
+
+/// Typed so the sealed staged epoch can distinguish a policy refusal from
+/// a subprocess or protocol failure without parsing the journal message.
+#[derive(Debug)]
+pub(super) struct StagedRefusal {
+    code: String,
+    detail: String,
+}
+
+impl std::fmt::Display for StagedRefusal {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            output,
+            "bucket guard refused staged tree ({}): {}",
+            self.code, self.detail
+        )
+    }
+}
+
+impl std::error::Error for StagedRefusal {}
+
 /// Basename the hook wrapper looks for while walking checkout ancestry.
 const GUARD_SCRIPT_RELATIVE: &str = "web/scripts/bucket-strategy-guard.sh";
 
@@ -496,11 +518,15 @@ pub(crate) async fn check_staged_forward_only(
                 errors.push(stdout.trim().chars().take(400).collect());
             }
             errors.truncate(10);
-            anyhow::bail!(
-                "bucket guard refused staged tree ({}): {}",
-                code,
-                errors.join("; ")
-            );
+            let detail = errors.join("; ");
+            if value.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+                return Err(StagedRefusal {
+                    code: code.to_owned(),
+                    detail,
+                }
+                .into());
+            }
+            anyhow::bail!("bucket guard refused staged tree ({code}): {detail}");
         }
         Err(_) => {
             let stderr_tail: String = String::from_utf8_lossy(&output.stderr)

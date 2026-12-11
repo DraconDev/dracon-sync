@@ -452,6 +452,24 @@ impl Epoch {
         Ok(rejected)
     }
 
+    async fn check_bucket_guard(
+        &self,
+        repo: &Path,
+        tree: &str,
+        timeout_secs: u64,
+    ) -> Result<Option<crate::bucket_guard::GuardDemotion>> {
+        let verdict = crate::bucket_guard::check_staged_forward_only(
+            repo,
+            timeout_secs,
+            std::env::var("DRACON_BUCKET_GUARD").ok().as_deref(),
+        )
+        .await;
+        if let CapturedHead::Unborn { symbolic_ref } = &self.snapshot.head {
+            crate::bucket_guard::first_commit::observe_unborn(repo, symbolic_ref, tree, &verdict);
+        }
+        verdict
+    }
+
     /// Returns true when index/worktree follow-up remains. One absolute deadline
     /// owns every child, hook, guard, signing operation and ref transaction.
     pub(super) async fn commit(
@@ -499,12 +517,8 @@ impl Epoch {
                         .verify_staged(repo, policy.stage_op_timeout_secs)
                         .await?;
                 }
-                crate::bucket_guard::check_staged_forward_only(
-                    repo,
-                    policy.stage_op_timeout_secs,
-                    std::env::var("DRACON_BUCKET_GUARD").ok().as_deref(),
-                )
-                .await
+                self.check_bucket_guard(repo, &tree, policy.stage_op_timeout_secs)
+                    .await
             };
             // A demoted forward-only refusal is an ADMITTED refusal, not a
             // clean pass: keep it so publication records it instead of
@@ -524,12 +538,8 @@ impl Epoch {
                     .verify_staged(repo, policy.stage_op_timeout_secs)
                     .await?;
             }
-            crate::bucket_guard::check_staged_forward_only(
-                repo,
-                policy.stage_op_timeout_secs,
-                std::env::var("DRACON_BUCKET_GUARD").ok().as_deref(),
-            )
-            .await?;
+            self.check_bucket_guard(repo, &tree, policy.stage_op_timeout_secs)
+                .await?;
             verify_storage(repo, &tree, policy.stage_op_timeout_secs, required_binding).await?;
             self.eligible(repo, policy, excluded).await?;
             self.unchanged(repo, &lock).await?;
@@ -2004,7 +2014,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(!pending, "a stale post-commit hook must not create follow-up work");
+        assert!(
+            !pending,
+            "a stale post-commit hook must not create follow-up work"
+        );
         assert_eq!(
             git(repo, &["show", "HEAD:file"], None)
                 .await

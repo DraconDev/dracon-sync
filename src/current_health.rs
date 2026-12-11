@@ -24,6 +24,7 @@ pub(super) enum Current {
     Stalled,
     Blocked,
     Paused,
+    AwaitingFirstCommit,
     #[default]
     Unknown,
 }
@@ -38,6 +39,9 @@ pub(super) struct Evidence {
     pub mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_push: Option<Observation>,
+    /// A local pre-commit policy refusal, not a publication attempt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_commit_guard: Option<crate::bucket_guard::first_commit::Refusal>,
     #[serde(skip)]
     pub push_failure_matches_tip: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -65,6 +69,12 @@ pub(super) fn classify(row: &RepoReportRow) -> Current {
     }
     if row.push_status == "BLOCKED" || matches!(row.state_cause, StateCause::Unowned { .. }) {
         return Current::Excluded;
+    }
+    if row.health.first_commit_guard.is_some() {
+        return Current::Blocked;
+    }
+    if row.push_status == "EMPTY" {
+        return Current::AwaitingFirstCommit;
     }
     // Historical errors and ancient commits cannot make unchanged idle work
     // unhealthy. Excluded bytes remain explicitly outside daemon convergence.
@@ -171,10 +181,11 @@ pub(super) const LABEL_RETRYING: &str = "⏳ RETRYING";
 pub(super) const LABEL_STALLED: &str = "🔴 STALLED";
 pub(super) const LABEL_BLOCKED: &str = "🚫 BLOCKED";
 pub(super) const LABEL_PAUSED: &str = "⏸️ PAUSED";
+pub(super) const LABEL_AWAITING_FIRST_COMMIT: &str = "🌱 NO COMMIT";
 pub(super) const LABEL_UNKNOWN: &str = "❔ UNKNOWN";
 
 /// Every label `status()` can return. Single source for layout sizing.
-pub(crate) const ALL_STATUS_LABELS: [&str; 11] = [
+pub(crate) const ALL_STATUS_LABELS: [&str; 12] = [
     LABEL_CLEAN,
     LABEL_REVIEW,
     LABEL_EXCLUDED,
@@ -185,6 +196,7 @@ pub(crate) const ALL_STATUS_LABELS: [&str; 11] = [
     LABEL_STALLED,
     LABEL_BLOCKED,
     LABEL_PAUSED,
+    LABEL_AWAITING_FIRST_COMMIT,
     LABEL_UNKNOWN,
 ];
 
@@ -203,6 +215,7 @@ pub(super) fn status(row: &RepoReportRow) -> (&'static str, Color) {
         Current::Stalled => (LABEL_STALLED, Color::Red),
         Current::Blocked => (LABEL_BLOCKED, Color::Red),
         Current::Paused => (LABEL_PAUSED, Color::Yellow),
+        Current::AwaitingFirstCommit => (LABEL_AWAITING_FIRST_COMMIT, Color::DarkGrey),
         Current::Unknown => (LABEL_UNKNOWN, Color::Yellow),
     }
 }
@@ -227,6 +240,9 @@ pub(super) fn label(row: &RepoReportRow) -> String {
     label
 }
 pub(super) fn push(row: &RepoReportRow) -> (String, Color) {
+    if row.push_status == "EMPTY" {
+        return ("— no commit".into(), Color::DarkGrey);
+    }
     match &row.health.last_push {
         Some(observed) => {
             let age = super::timestamp_secs().saturating_sub(observed.attempted_at);

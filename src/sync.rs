@@ -4786,7 +4786,11 @@ async fn stage_commit_and_push(
         let ahead = publication_ahead.unwrap_or(u64::MAX);
         match run_publication_actor(&mut *ctx, has_origin, ahead).await {
             Ok(PublicationRound {
-                report: PushReport::Attempted { ok: true, degraded: false },
+                report:
+                    PushReport::Attempted {
+                        ok: true,
+                        degraded: false,
+                    },
                 ..
             }) => {
                 if let Err(e) = crate::daemon::refresh_publish_upstream(repo, policy).await {
@@ -4815,7 +4819,12 @@ async fn stage_commit_and_push(
             // remote is still paused — same treatment (no success-
             // clear, no failure burn; pause memory retained).
             Ok(PublicationRound {
-                report: PushReport::Attempted { ok: true, degraded: true } | PushReport::AllPaused,
+                report:
+                    PushReport::Attempted {
+                        ok: true,
+                        degraded: true,
+                    }
+                    | PushReport::AllPaused,
                 ..
             }) => {
                 return Ok(Some(SyncOutcome::PushPaused));
@@ -4862,7 +4871,11 @@ async fn stage_commit_and_push(
                     crate::daemon::record_gate_failure_artifact(repo, &msg, Some(detail));
                 }
                 if destination_managed {
-                    crate::daemon::record_destination_push_failure(repo, failed_tip.as_deref(), &msg);
+                    crate::daemon::record_destination_push_failure(
+                        repo,
+                        failed_tip.as_deref(),
+                        &msg,
+                    );
                     return Ok(Some(SyncOutcome::PushPaused));
                 }
                 crate::daemon::record_push_failure(repo, failed_tip.as_deref(), &msg);
@@ -6559,7 +6572,11 @@ async fn handle_ahead_push(ctx: &mut SyncContext<'_>, svc: &GitService) -> Resul
         let has_origin = ctx.has_origin;
         match run_publication_actor(&mut *ctx, has_origin, ahead).await {
             Ok(PublicationRound {
-                report: PushReport::Attempted { ok: true, degraded: false },
+                report:
+                    PushReport::Attempted {
+                        ok: true,
+                        degraded: false,
+                    },
                 ..
             }) => {
                 crate::daemon::record_push_success(ctx.repo);
@@ -6576,7 +6593,12 @@ async fn handle_ahead_push(ctx: &mut SyncContext<'_>, svc: &GitService) -> Resul
             // so the caller maps it to PushPaused (retains activity
             // + frozen pause counters, no cooldown).
             Ok(PublicationRound {
-                report: PushReport::Attempted { ok: true, degraded: true } | PushReport::AllPaused,
+                report:
+                    PushReport::Attempted {
+                        ok: true,
+                        degraded: true,
+                    }
+                    | PushReport::AllPaused,
                 ..
             }) => {
                 return Ok(PushReport::AllPaused);
@@ -6649,7 +6671,11 @@ async fn handle_ahead_push(ctx: &mut SyncContext<'_>, svc: &GitService) -> Resul
                 // inside the helper still bounds it.
                 refresh_stale_upstream_ref(ctx.repo).await;
                 if destination_managed {
-                    crate::daemon::record_destination_push_failure(ctx.repo, failed_tip.as_deref(), &msg);
+                    crate::daemon::record_destination_push_failure(
+                        ctx.repo,
+                        failed_tip.as_deref(),
+                        &msg,
+                    );
                     return Ok(PushReport::AllPaused);
                 }
                 crate::daemon::record_push_failure(ctx.repo, failed_tip.as_deref(), &msg);

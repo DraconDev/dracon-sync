@@ -2229,11 +2229,9 @@ pub(crate) fn repo_state_flags_with_push_failure(
     // no commits at all (typically fresh `git init`). Distinct from
     // `NO_UPSTREAM`: an empty repo's NO_UPSTREAM is EXPECTED (there is
     // no commit to push yet, so `branch.<name>.remote` was never set),
-    // not a sign of a broken upstream config. The hint for an
-    // EMPTY_REPO is "no commits yet — make first commit to enable
-    // push", which guides the operator to the right action. The flag
-    // also lets the push_status derivation show "EMPTY" instead of the
-    // misleading "FAIL" — no push was attempted.
+    // not a sign of a broken upstream config. The flag lets the report
+    // distinguish waiting for a first commit from a local guard refusal,
+    // without claiming that a push was attempted.
     if status.last_commit_hash.is_none() {
         flags.push("EMPTY_REPO".to_string());
     }
@@ -2569,6 +2567,8 @@ pub(crate) enum StateCause {
     Untracked,
     Intentional,
     Failed,
+    AwaitingFirstCommit,
+    FirstCommitBlocked,
     Idle,
     Cold,
     Healthy,
@@ -2596,6 +2596,8 @@ impl StateCause {
             StateCause::Untracked => "untracked-only",
             StateCause::Intentional => "intentional",
             StateCause::Failed => "failed",
+            StateCause::AwaitingFirstCommit => "awaiting_first_commit",
+            StateCause::FirstCommitBlocked => "first_commit_blocked",
             StateCause::Idle => "idle",
             StateCause::Cold => "cold",
             StateCause::Healthy => "healthy",
@@ -2826,7 +2828,7 @@ pub(crate) fn repo_hint(flags: &[String], warn: bool, concern: bool) -> String {
     // would be misleading — `git push -u origin HEAD` fails with
     // "src refspec HEAD does not match any" on an empty repo.
     if flags.iter().any(|f| f == "EMPTY_REPO") {
-        return "no commits yet — make first commit to enable push".to_string();
+        return "no commits yet — awaiting first commit".to_string();
     }
     if flags.iter().any(|f| f == "NO_UPSTREAM") {
         // CHANGED 2026-06-20: the original hint "run dracon-sync repair concerns
@@ -3492,9 +3494,18 @@ fn push_observation(
         ])
         .arg(&tracking_ref)
         .output();
-    let confirmed = logged.ok().filter(|output| output.status.success()).and_then(|output| {
-        confirmed_push_at(&output.stdout, &tracking_ref, head, observed.attempted_at, timestamp_secs())
-    });
+    let confirmed = logged
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| {
+            confirmed_push_at(
+                &output.stdout,
+                &tracking_ref,
+                head,
+                observed.attempted_at,
+                timestamp_secs(),
+            )
+        });
     if let Some(at) = confirmed {
         observed.attempted_at = at;
         observed.succeeded = true;
@@ -4268,7 +4279,10 @@ fn apply_report_scheduler_snapshot(
             evidence.publication_phase == Some(crate::daemon::scheduler_evidence::Phase::Pushing)
         })
         .map(|(path, evidence)| {
-            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy();
             match evidence.publication_secs {
                 Some(age) => format!("{name} {age}s"),
                 None => name.into_owned(),
@@ -4322,6 +4336,10 @@ fn apply_report_scheduler_snapshot(
             current_health::Current::Publishing => StateCause::Pushing,
             current_health::Current::Retrying => StateCause::Committing,
             current_health::Current::Stalled => StateCause::Stalled,
+            current_health::Current::AwaitingFirstCommit => StateCause::AwaitingFirstCommit,
+            current_health::Current::Blocked if row.health.first_commit_guard.is_some() => {
+                StateCause::FirstCommitBlocked
+            }
             current_health::Current::Blocked => match row.state_cause.clone() {
                 cause @ StateCause::Unowned { .. } => cause,
                 _ => StateCause::Failed,
@@ -4768,6 +4786,17 @@ pub(crate) async fn run_repos_report(
         if let Some(flag) = recovery_flag { flags.push(flag.to_owned()); }
         if demotion.is_some() { flags.push(DEMOTION_FLAG.to_owned()); }
         if let Some(flag) = hygiene_flag { flags.push(flag.to_owned()); }
+        let awaiting_first_commit = !history_broken
+            && flags.iter().any(|flag| flag == "EMPTY_REPO")
+            && !flags.iter().any(|flag| flag == "INTENTIONAL_NO_UPSTREAM");
+        let first_commit_guard = if awaiting_first_commit {
+            crate::bucket_guard::first_commit::pending(&repo, &effective_status.branch, now_secs)
+        } else {
+            None
+        };
+        if first_commit_guard.is_some() {
+            concern = true;
+        }
 
         if report_checks_deferred {
             flags.push("REPORT_CHECKS_DEFERRED".to_string());
@@ -4935,6 +4964,8 @@ pub(crate) async fn run_repos_report(
                     missing_objects
                 )
             }
+        } else if let Some(refusal) = &first_commit_guard {
+            refusal.hint()
         } else if let Some(h) = ownership_warning_hint {
             h
         } else if push_budget_exhausted {
@@ -4981,6 +5012,10 @@ pub(crate) async fn run_repos_report(
                 _ => "ownership blocked".to_string(),
             };
             ("BLOCKED".to_string(), detail)
+        } else if awaiting_first_commit {
+            // No local commit means no push to attempt. Guard refusals are
+            // surfaced as local evidence, not in push_error or retry budgets.
+            ("EMPTY".to_string(), String::new())
         } else if push_budget_exhausted {
             let info = stuck_info.as_ref().unwrap();
             // R4-SR-11: redacted copy (see binding above).
@@ -5009,18 +5044,6 @@ pub(crate) async fn run_repos_report(
                 } else {
                     format!("{} objects missing from history", missing_objects)
                 },
-            )
-        } else if flags.iter().any(|f| f == "EMPTY_REPO") {
-            // ADDED 2026-07-21 (v0.112.29): empty repos (no commits)
-            // get push_status = EMPTY, not FAIL. No push was ever
-            // attempted (the daemon's `is_repo_ready` skips empty
-            // repos), so "FAIL" would be a false positive. The status
-            // string is "no commits yet" so the operator's eye is
-            // drawn to the actionable cause instead of an opaque
-            // "push: fail" label.
-            (
-                "EMPTY".to_string(),
-                "no commits yet — awaiting first commit".to_string(),
             )
         } else if flags.iter().any(|f| f == "NO_UPSTREAM") {
             // CHANGED 2026-06-20: the `NO_UPSTREAM` flag now also fires
@@ -5159,6 +5182,7 @@ pub(crate) async fn run_repos_report(
         let effective_remotes =
             report_effective_remote_legs(policy, &repo_override, repo.as_ref(), pack_too_large.0);
         let mut health = current_health::Evidence {
+            first_commit_guard,
             last_push: push_observation(&repo, &effective_status.branch, &last_hash, &upstream_label),
             mirror_unpublished: mirror_unpublished(
                 &repo,
@@ -5785,7 +5809,10 @@ fn print_repos_vertical(
         );
         println!("{gutter}push-to:   {push_to_text}");
         if let Some(owner) = &row.github_owner {
-            println!("{gutter}github:    {}", colorize(owner, github_owner_color(owner)));
+            println!(
+                "{gutter}github:    {}",
+                colorize(owner, github_owner_color(owner))
+            );
         }
         println!("{gutter}push:      {push_styled}");
         let (git_size, git_color) = size_cell_text(
@@ -7438,8 +7465,7 @@ fn rich_kept_columns(
 
 fn show_mirror_lag(rows: &[RepoReportRow]) -> bool {
     rows.iter().any(|row| {
-        row.push_to_remotes.len() > 1
-            || row.health.mirror_unpublished.values().any(|lag| *lag > 0)
+        row.push_to_remotes.len() > 1 || row.health.mirror_unpublished.values().any(|lag| *lag > 0)
     })
 }
 
@@ -7816,11 +7842,10 @@ fn build_repos_rich_table_with_hidden(
             chg(row.excluded_dirty),
             Cell::new(ab_text).fg(ab_color),
             Cell::new(push_text).fg(push_color),
-            Cell::new(rem_text).fg(
-                row.github_owner
-                    .as_deref()
-                    .map_or(Color::Cyan, github_owner_color),
-            ),
+            Cell::new(rem_text).fg(row
+                .github_owner
+                .as_deref()
+                .map_or(Color::Cyan, github_owner_color)),
             pulse(row.commits_1h),
             pulse(row.commits_6h),
             pulse(row.commits_24h),
@@ -10546,12 +10571,24 @@ mod tests {
     fn only_newer_origin_push_for_the_current_tip_supersedes_failure() {
         let tracking_ref = "refs/remotes/origin/main";
         let push = b"current\trefs/remotes/origin/main@{20}\tupdate by push\n";
-        assert_eq!(confirmed_push_at(push, tracking_ref, "current", 10, 30), Some(20));
-        assert_eq!(confirmed_push_at(push, tracking_ref, "current", 21, 30), None);
-        assert_eq!(confirmed_push_at(push, tracking_ref, "current", 10, 19), None);
+        assert_eq!(
+            confirmed_push_at(push, tracking_ref, "current", 10, 30),
+            Some(20)
+        );
+        assert_eq!(
+            confirmed_push_at(push, tracking_ref, "current", 21, 30),
+            None
+        );
+        assert_eq!(
+            confirmed_push_at(push, tracking_ref, "current", 10, 19),
+            None
+        );
         assert_eq!(confirmed_push_at(push, tracking_ref, "other", 10, 30), None);
         let fetch = b"current\trefs/remotes/origin/main@{20}\tfetch: fast-forward\n";
-        assert_eq!(confirmed_push_at(fetch, tracking_ref, "current", 10, 30), None);
+        assert_eq!(
+            confirmed_push_at(fetch, tracking_ref, "current", 10, 30),
+            None
+        );
     }
 
     #[test]
@@ -11908,7 +11945,7 @@ mod tests {
     /// ADDED 2026-07-21 (v0.112.29): a fresh `git init` repo with
     /// NO commits gets the `EMPTY_REPO` flag, distinct from `DIRTY`
     /// or `NO_UPSTREAM`. The hint for this state is
-    /// "no commits yet — make first commit to enable push" so the
+    /// "no commits yet — awaiting first commit" so the
     /// operator knows the right action (make a commit, NOT run
     /// `dracon-sync repair concerns --apply` which would fail with "src
     /// refspec HEAD does not match any").
@@ -12966,9 +13003,9 @@ mod tests {
         };
         apply_report_scheduler_snapshot(&mut rows, Some(&snapshot), 100);
         assert_eq!(rows[0].health.current, current_health::Current::Queued);
-        assert!(rich_hint_link_out(&rows, 180)
-            .unwrap()
-            .contains("waiting for publication admission (615s) · active push: ai-auto-writer 420s"));
+        assert!(rich_hint_link_out(&rows, 180).unwrap().contains(
+            "waiting for publication admission (615s) · active push: ai-auto-writer 420s"
+        ));
     }
 
     #[test]
@@ -13507,7 +13544,10 @@ mod tests {
         let (table, hidden) = build_repos_rich_table_with_hidden(&[row], false, 200);
         let rendered = table.to_string();
         assert!(!rendered.contains("MIRROR LAG"), "{rendered}");
-        assert!(rendered.contains("A/B") && rendered.contains("↑3"), "{rendered}");
+        assert!(
+            rendered.contains("A/B") && rendered.contains("↑3"),
+            "{rendered}"
+        );
         assert!(rendered.contains("OWNER"), "{rendered}");
         assert!(rendered.contains("🐙 dracon-uk"), "{rendered}");
         assert!(hidden.is_empty(), "{hidden:?}");
@@ -17918,7 +17958,8 @@ mod v011321_tests {
     #[test]
     fn active_publication_replaces_generic_repair_advice_and_keeps_diagnostics() {
         use super::current_health::Current;
-        let generic = "run dracon-sync repair concerns --apply (push or rewrite); GitHub pack guard clear";
+        let generic =
+            "run dracon-sync repair concerns --apply (push or rewrite); GitHub pack guard clear";
         let expected = "local commits await daemon publication; GitHub pack guard clear";
         let failure = "last push failed for this revision: hook refused";
         for current in [
