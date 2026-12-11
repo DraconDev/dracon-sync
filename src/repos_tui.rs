@@ -250,7 +250,7 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         Span::styled(" dracon-sync ", Style::default().add_modifier(Modifier::BOLD)),
         Span::raw(format!("· {health} · {} repos · ", p.repos)),
         Span::styled(format!("{} clean", p.ok), Style::default().fg(Color::Green)),
-        Span::raw(format!(" · {} active · {} queued · {} concern", p.active, p.pending, p.concern)),
+        Span::raw(format!(" · {} active · {} queued · {} warn · {} concern", p.active, p.pending, p.warn, p.concern)),
         Span::raw(format!(" · refreshed {}s ago", app.last_refresh.elapsed().as_secs())),
     ]);
     let error = app.last_error.as_deref().unwrap_or("q quit · j/k or arrows select · Enter/d detail · r refresh · h help");
@@ -284,7 +284,13 @@ fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
         Line::from(format!("branch: {}  upstream: {}", row.branch, row.upstream)),
         Line::from(format!("phase: {phase}  changes: M{} S{} U{}", row.modified, row.staged, row.untracked)),
         Line::from(format!("A/B: ↑{} ↓{}  push: {} {}", row.ahead, row.behind, row.push_status, row.last_push)),
+        Line::from(format!("flags: {}", row.state_flags.join(", "))),
         Line::from(format!("last: {} · {}", row.last_when, row.last_msg)),
+        if row.push_error.is_empty() {
+            Line::from("push detail: none")
+        } else {
+            Line::from(Span::styled(format!("push detail: {}", row.push_error), Style::default().fg(Color::Red)))
+        },
         Line::from(Span::styled(format!("hint: {}", row.hint), Style::default().fg(Color::DarkGray))),
     ];
     frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }).block(Block::default().borders(Borders::ALL).title(" selected repository ")), area);
