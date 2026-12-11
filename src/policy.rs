@@ -2530,7 +2530,6 @@ mod tests {
         "incident_ledger_max_lines",
         "max_push_blob_bytes",
         "max_stage_batch_files",
-        "max_captured_staged_files",
         "max_stage_file_bytes",
         "min_commit_interval_secs",
         "publish_targets",
