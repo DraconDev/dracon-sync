@@ -137,6 +137,42 @@ fn activity_expires_even_if_no_new_sample_arrives() {
 }
 
 #[test]
+fn monitor_is_full_width_black_table_with_visible_legend() {
+    let mut terminal =
+        Terminal::new(ratatui::backend::TestBackend::new(120, 34)).unwrap();
+    let mut app = App::default();
+    app.apply(
+        snapshot(vec![row("/repo", State::Queued, "a", None)]),
+        &Options::default(),
+    );
+    terminal.draw(|f| draw(f, &mut app, false)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let text: Vec<String> = (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer.cell((x, y)).expect("buffer cell").symbol())
+                .collect()
+        })
+        .collect();
+    let text = text.join("\n");
+    assert!(text.contains("Repository"), "missing table header: {text}");
+    assert!(text.contains("M/S/U"), "missing changes column: {text}");
+    assert!(text.contains("Legend"), "missing visible legend: {text}");
+    assert!(text.contains("CLEAN"), "missing legend states: {text}");
+    assert_eq!(
+        buffer.cell((0, 0)).expect("buffer cell").bg,
+        Color::Black
+    );
+    assert_eq!(
+        buffer
+            .cell((buffer.area.width - 1, buffer.area.height - 1))
+            .expect("buffer cell")
+            .bg,
+        Color::Black
+    );
+}
+
+#[test]
 fn monitor_handles_narrow_loading_and_expanded_detail_layouts() {
     for (width, height) in [(30, 10), (82, 24), (120, 34)] {
         let mut terminal =
