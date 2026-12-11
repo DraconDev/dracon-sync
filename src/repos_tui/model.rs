@@ -408,12 +408,13 @@ async fn inspect(repo: &Path, policy: &crate::policy::SyncPolicy) -> Result<GitO
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
-    let untracked = untracked_paths
-        .len()
-        .saturating_sub(crate::git::count_nested_repo_untracked_entries(
-            repo,
-            &untracked_entries,
-        ));
+    let untracked =
+        untracked_paths
+            .len()
+            .saturating_sub(crate::git::count_nested_repo_untracked_entries(
+                repo,
+                &untracked_entries,
+            ));
     let excluded = excluded_paths.len();
     let branch = git(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
     ensure!(
@@ -461,9 +462,15 @@ async fn inspect(repo: &Path, policy: &crate::policy::SyncPolicy) -> Result<GitO
     ensure!(commit.status.success(), "cannot read HEAD commit");
     let text = String::from_utf8_lossy(&commit.stdout);
     let mut commit_fields = text.splitn(3, '\0');
-    let stamp = commit_fields.next().context("malformed commit observation")?;
-    let author = commit_fields.next().context("malformed commit observation")?;
-    let subject = commit_fields.next().context("malformed commit observation")?;
+    let stamp = commit_fields
+        .next()
+        .context("malformed commit observation")?;
+    let author = commit_fields
+        .next()
+        .context("malformed commit observation")?;
+    let subject = commit_fields
+        .next()
+        .context("malformed commit observation")?;
     observed.committed_at = stamp.parse()?;
     observed.author = author.trim().to_owned();
     observed.subject = subject.trim_end().to_owned();
@@ -495,6 +502,82 @@ async fn inspect(repo: &Path, policy: &crate::policy::SyncPolicy) -> Result<GitO
                 .trim_end()
                 .to_owned(),
         );
+    }
+    // Commit pulse (1h/6h/24h), Git size, and push targets: the same
+    // fields the rich one-shot table shows, gathered through the same
+    // checkout-bound, environment-stripped Git helper as the rest of
+    // this observation. All run before the HEAD-moved guard below, so a
+    // daemon commit landing mid-sample invalidates the whole row rather
+    // than pairing fields from two different tips.
+    let pulse = git(repo, &["log", "--format=%ct", "--after=1 day ago", "HEAD"]).await?;
+    ensure!(pulse.status.success(), "cannot read commit pulse");
+    {
+        let now = crate::policy::timestamp_secs();
+        let mut counts = [0usize; 3];
+        for line in String::from_utf8_lossy(&pulse.stdout).lines() {
+            let Ok(ts) = line.trim().parse::<u64>() else {
+                continue;
+            };
+            counts[2] += 1;
+            if ts >= now.saturating_sub(6 * 3600) {
+                counts[1] += 1;
+            }
+            if ts >= now.saturating_sub(3600) {
+                counts[0] += 1;
+            }
+        }
+        observed.commits = counts;
+    }
+    let size = git(repo, &["count-objects", "-v"]).await?;
+    if size.status.success() {
+        observed.git_size_bytes = parse_count_objects(&size.stdout);
+    }
+    let origin = git(repo, &["remote", "get-url", "origin"]).await?;
+    let origin_url = origin
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&origin.stdout).trim().to_owned());
+    {
+        let mut excluded_remotes =
+            crate::report::effective_excluded_remotes(policy, &repo_override, repo);
+        let has_codeberg = policy
+            .remotes
+            .iter()
+            .any(|r| r.effective_auth_type() == crate::policy::AuthType::Codeberg);
+        let tracking = has_codeberg && has_codeberg_tracking(repo, &observed.branch).await;
+        if crate::git::multi_remote::codeberg_push_excluded_for_repo(
+            &policy.remotes,
+            repo_override.auto_create_on_codeberg,
+            tracking,
+            repo,
+            policy.sync_visibility_interval_hours,
+        ) && !excluded_remotes.iter().any(|e| e == "codeberg")
+        {
+            excluded_remotes.push("codeberg".to_string());
+        }
+        let filtered =
+            crate::git::multi_remote::filter_remotes_by_exclude(&policy.remotes, &excluded_remotes);
+        let targets = crate::git::multi_remote::effective_push_targets(
+            origin_url.as_deref(),
+            &filtered,
+            name(repo),
+        );
+        observed.owner = origin_url
+            .as_deref()
+            .and_then(crate::visibility::parse_github_owner_repo)
+            .or_else(|| {
+                targets.kept.iter().find_map(|remote| {
+                    crate::visibility::parse_github_owner_repo(&remote.resolve_push_url(name(repo)))
+                })
+            })
+            .map(|(owner, _)| owner)
+            .filter(|owner| {
+                owner
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            });
+        observed.push_legs = targets.legs();
+        observed.push_forges = targets.forges();
     }
     // Do not pair the old commit with a new branch delta if the daemon just
     // advanced the ref during the sample.
@@ -646,8 +729,44 @@ pub(super) async fn inventory(opts: Options) -> Result<(usize, u64)> {
     Ok(total)
 }
 
+pub(super) fn sort_rows(rows: &mut Vec<Row>, sort: &str) {
+    rows.sort_by(|a, b| {
+        let order = match sort {
+            "name" => name(&a.path).cmp(name(&b.path)),
+            "ahead" => b
+                .git
+                .as_ref()
+                .and_then(|g| g.delta)
+                .map(|p| p.0)
+                .cmp(&a.git.as_ref().and_then(|g| g.delta).map(|p| p.0)),
+            "behind" => b
+                .git
+                .as_ref()
+                .and_then(|g| g.delta)
+                .map(|p| p.1)
+                .cmp(&a.git.as_ref().and_then(|g| g.delta).map(|p| p.1)),
+            "modified" => b
+                .git
+                .as_ref()
+                .map(|g| g.modified)
+                .cmp(&a.git.as_ref().map(|g| g.modified)),
+            // Default (also the CLI's `updated`): newest HEAD commit first,
+            // the same order the one-shot report uses. The table's Updated
+            // column shows this commit's age, so the rows read in the same
+            // direction as the ages they display.
+            _ => b
+                .git
+                .as_ref()
+                .map(|g| g.committed_at)
+                .cmp(&a.git.as_ref().map(|g| g.committed_at)),
+        };
+        order.then_with(|| a.path.cmp(&b.path))
+    });
+}
+
 pub(super) async fn collect(opts: Options) -> Result<Snapshot> {
     let (repos, _) = discover(&opts)?;
+    let policy = crate::policy::SyncPolicy::load(&opts.policy)?;
     let total = repos.len();
     let rows = async {
         let selected: Vec<_> = repos
@@ -672,14 +791,17 @@ pub(super) async fn collect(opts: Options) -> Result<Snapshot> {
             );
         }
         Ok::<_, anyhow::Error>(
-            futures::stream::iter(selected.into_iter().map(|path| async move {
-                let result =
-                    tokio::time::timeout(std::time::Duration::from_secs(12), inspect(path))
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(anyhow::anyhow!("repository observation timed out"))
-                        });
-                (path.clone(), result)
+            futures::stream::iter(selected.into_iter().map(|path| {
+                let policy = policy.clone();
+                async move {
+                    let result = tokio::time::timeout(
+                        std::time::Duration::from_secs(12),
+                        inspect(path, &policy),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("repository observation timed out")));
+                    (path.clone(), result)
+                }
             }))
             .buffer_unordered(4)
             .collect::<Vec<_>>()
@@ -768,34 +890,7 @@ pub(super) async fn collect(opts: Options) -> Result<Snapshot> {
             warning,
         });
     }
-    result.sort_by(|a, b| {
-        let order = match opts.sort.as_str() {
-            "name" => name(&a.path).cmp(name(&b.path)),
-            "ahead" => b
-                .git
-                .as_ref()
-                .and_then(|g| g.delta)
-                .map(|p| p.0)
-                .cmp(&a.git.as_ref().and_then(|g| g.delta).map(|p| p.0)),
-            "behind" => b
-                .git
-                .as_ref()
-                .and_then(|g| g.delta)
-                .map(|p| p.1)
-                .cmp(&a.git.as_ref().and_then(|g| g.delta).map(|p| p.1)),
-            "modified" => b
-                .git
-                .as_ref()
-                .map(|g| g.modified)
-                .cmp(&a.git.as_ref().map(|g| g.modified)),
-            _ => b
-                .git
-                .as_ref()
-                .map(|g| g.committed_at)
-                .cmp(&a.git.as_ref().map(|g| g.committed_at)),
-        };
-        order.then_with(|| a.path.cmp(&b.path))
-    });
+    sort_rows(&mut result, &opts.sort);
     Ok(Snapshot {
         rows: result,
         fleet,

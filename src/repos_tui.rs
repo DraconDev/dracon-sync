@@ -532,7 +532,7 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ""
     };
     let text = vec![
-        Line::from(vec![Span::styled(" dracon-sync ", colored_style(Color::Cyan).add_modifier(Modifier::BOLD)), Span::raw(format!("· {mode}{pause} · {} watched / {} shown · {} clean · {} queued · {} review · {} incomplete", f.inspected, app.shown.len(), count(State::Clean), count(State::Queued), rows().filter(|r| r.concern.is_some()).count(), f.incomplete))]),
+        Line::from(vec![Span::styled(" dracon-sync ", colored_style(Color::Cyan).add_modifier(Modifier::BOLD)), Span::raw(format!("· {mode}{pause} · {} watched / {} shown · {} clean · {} pending · {} active · {} review · {} incomplete", f.inspected, app.shown.len(), count(State::Clean), count(State::Pending), count(State::Queued) + count(State::Working) + count(State::Publishing) + count(State::Retrying), rows().filter(|r| r.concern.is_some()).count(), f.incomplete))]),
         Line::from(format!(" memory {mem} | publication {publication} | aged spools {spool} | {} recorded push holds", f.stuck)),
         Line::from(format!(" {sample}{}", if app.refreshing { " · refreshing" } else { "" })),
     ];
@@ -566,51 +566,268 @@ fn counts(row: &Row) -> String {
         .and_then(|g| g.delta)
         .map_or_else(|| "?/?".into(), |(a, b)| format!("{a}/{b}"))
 }
-fn change_counts(row: &Row) -> String {
-    row.git.as_ref().map_or_else(
-        || "?/?/?".into(),
-        |g| format!("{}/{}/{}", g.modified, g.staged, g.untracked),
-    )
+
+fn compact_age(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+fn updated_age(row: &Row, now: u64) -> String {
+    row.git
+        .as_ref()
+        .filter(|g| g.tip.is_some() && g.committed_at > 0)
+        .map_or_else(
+            || "—".into(),
+            |g| compact_age(now.saturating_sub(g.committed_at)),
+        )
+}
+
+fn push_cell(row: &Row, now: u64) -> (String, Color) {
+    match &row.push {
+        Some(push) => (
+            format!(
+                "{} {}",
+                if push.succeeded { "OK" } else { "FAIL" },
+                compact_age(now.saturating_sub(push.attempted_at))
+            ),
+            if push.succeeded {
+                Color::Green
+            } else {
+                Color::Red
+            },
+        ),
+        None => ("— unknown".into(), Color::Gray),
+    }
+}
+
+fn compact_size(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    const KIB: u64 = 1024;
+    if bytes >= GIB {
+        let value = bytes as f64 / GIB as f64;
+        if value >= 10.0 {
+            format!("{value:.0}G")
+        } else {
+            format!("{value:.1}G")
+        }
+    } else if bytes >= MIB {
+        let value = bytes as f64 / MIB as f64;
+        if value >= 100.0 {
+            format!("{value:.0}M")
+        } else {
+            format!("{value:.1}M")
+        }
+    } else if bytes >= KIB {
+        format!("{}K", bytes / KIB)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+fn git_size_cell(row: &Row) -> (String, Color) {
+    let Some(g) = &row.git else {
+        return ("?".into(), Color::Gray);
+    };
+    let (label, color) = crate::report::size_label(g.git_size_bytes, false);
+    if g.has_modules {
+        if let Some(bytes) = g.git_size_bytes {
+            return (format!("{}+?", compact_size(bytes)), color);
+        }
+    }
+    (label, color)
+}
+
+fn forge_icon(forge: &str) -> Option<&'static str> {
+    if forge.contains("github") {
+        Some("🐙")
+    } else if forge.contains("gitlab") {
+        Some("🦊")
+    } else if forge.contains("codeberg") {
+        Some("🗻")
+    } else {
+        None
+    }
+}
+
+fn owner_cell(row: &Row) -> String {
+    let Some(g) = &row.git else {
+        return "—".into();
+    };
+    let mut cell = g
+        .push_forges
+        .iter()
+        .filter_map(|forge| forge_icon(forge))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(owner) = &g.owner {
+        if !cell.is_empty() {
+            cell.push(' ');
+        }
+        cell.push_str(&safe_text(owner));
+    }
+    if cell.is_empty() {
+        "—".into()
+    } else {
+        cell
+    }
+}
+
+fn repository_label(row: &Row, full_path: bool) -> String {
+    let base = if full_path {
+        row.path.to_string_lossy().into_owned()
+    } else {
+        name(&row.path).to_owned()
+    };
+    let branch = row.git.as_ref().map_or("", |g| g.branch.as_str());
+    let display = if branch.is_empty() || branch == "main" || branch == "-" {
+        base
+    } else {
+        format!("{base}⚡{branch}")
+    };
+    let (vis, badge) = match row.git.as_ref() {
+        Some(g) => (
+            if g.private == Some(true) {
+                "🔒"
+            } else {
+                "  "
+            },
+            if g.nested { ">" } else { " " },
+        ),
+        None => ("  ", " "),
+    };
+    let concern = if row.concern.is_some() { "! " } else { "" };
+    safe_text(&format!("{concern}{vis}{badge} {display}"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Col {
+    Index,
+    Status,
+    Repository,
+    Modified,
+    Staged,
+    Untracked,
+    Excluded,
+    AheadBehind,
+    Updated,
+    Push,
+    Owner,
+    Commits1h,
+    Commits6h,
+    Commits24h,
+    GitSize,
+    Touched,
+}
+
+impl Col {
+    fn header(self) -> &'static str {
+        match self {
+            Self::Index => "#",
+            Self::Status => "Status",
+            Self::Repository => "Repository",
+            Self::Modified => "Modified",
+            Self::Staged => "Staged",
+            Self::Untracked => "Untracked",
+            Self::Excluded => "Excluded",
+            Self::AheadBehind => "Ahead/Behind",
+            Self::Updated => "Updated",
+            Self::Push => "Push",
+            Self::Owner => "Owner",
+            Self::Commits1h => "1h",
+            Self::Commits6h => "6h",
+            Self::Commits24h => "24h",
+            Self::GitSize => "Git size",
+            Self::Touched => "Touched",
+        }
+    }
+
+    fn constraint(self) -> Constraint {
+        match self {
+            Self::Index => Constraint::Length(4),
+            Self::Status => Constraint::Length(11),
+            Self::Repository => Constraint::Min(18),
+            Self::Modified => Constraint::Length(9),
+            Self::Staged => Constraint::Length(8),
+            Self::Untracked => Constraint::Length(10),
+            Self::Excluded => Constraint::Length(10),
+            Self::AheadBehind => Constraint::Length(13),
+            Self::Updated => Constraint::Length(9),
+            Self::Push => Constraint::Length(12),
+            Self::Owner => Constraint::Length(16),
+            Self::Commits1h | Self::Commits6h => Constraint::Length(5),
+            Self::Commits24h => Constraint::Length(6),
+            Self::GitSize => Constraint::Length(11),
+            Self::Touched => Constraint::Length(15),
+        }
+    }
+
+    fn estimate(self) -> usize {
+        match self.constraint() {
+            Constraint::Length(width) => width as usize,
+            Constraint::Min(width) => width as usize,
+            _ => 0,
+        }
+    }
+}
+
+fn table_columns(area_width: u16) -> Vec<Col> {
+    use Col::*;
+    let mut cols = vec![Index, Status, Repository];
+    // Like the print tiers: the per-class change columns need the width;
+    // narrower terminals keep the decision columns (status, repository,
+    // ahead/behind, updated, push) and the full counts stay in the
+    // details view.
+    if area_width >= 96 {
+        cols.extend([Modified, Staged, Untracked, Excluded]);
+    }
+    if area_width >= 72 {
+        cols.push(AheadBehind);
+    }
+    cols.extend([
+        Updated, Push, Owner, Commits1h, Commits6h, Commits24h, GitSize, Touched,
+    ]);
+    // Drop the least decision-relevant extras first (the print rich
+    // tier's order), funding the repository column.
+    let estimate = |cols: &[Col]| {
+        cols.iter().map(|c| c.estimate()).sum::<usize>() + cols.len().saturating_sub(1) + 4
+    };
+    for drop in [Touched, Commits1h, Commits6h, Commits24h, GitSize, Owner] {
+        if estimate(&cols) <= area_width as usize {
+            break;
+        }
+        cols.retain(|c| *c != drop);
+    }
+    cols
 }
 
 fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool) {
-    let current = app.view.scheduler_current(crate::policy::timestamp_secs());
-    let show_branch = area.width >= 140;
-    let show_changes = area.width >= 96;
-    let show_delta = area.width >= 72;
-    let show_age = area.width >= 72;
-
-    let mut headers = vec![
-        Cell::from("#"),
-        Cell::from("Status"),
-        Cell::from("Repository"),
-    ];
-    let mut widths = vec![
-        Constraint::Length(4),
-        Constraint::Length(11),
-        Constraint::Min(14),
-    ];
-    if show_branch {
-        headers.push(Cell::from("Branch"));
-        widths.push(Constraint::Length(16));
-    }
-    if show_changes {
-        headers.push(Cell::from("M/S/U"));
-        widths.push(Constraint::Length(11));
-    }
-    if show_delta {
-        headers.push(Cell::from("A/B"));
-        widths.push(Constraint::Length(8));
-    }
-    if show_age {
-        headers.push(Cell::from("Age"));
-        widths.push(Constraint::Length(7));
-    }
-    headers.push(Cell::from("Push"));
-    widths.push(Constraint::Length(6));
+    let now = crate::policy::timestamp_secs();
+    let current = app.view.scheduler_current(now);
+    let cols = table_columns(area.width);
+    let headers: Vec<Cell> = cols.iter().map(|col| Cell::from(col.header())).collect();
+    let widths: Vec<Constraint> = cols.iter().map(|col| col.constraint()).collect();
     let header = TableRow::new(headers)
         .style(colored_style(Color::Cyan).add_modifier(Modifier::BOLD))
         .height(1);
+
+    let change_cell = |value: Option<usize>| match value {
+        None => Cell::from("?").style(colored_style(Color::Gray)),
+        Some(0) => Cell::from("—").style(colored_style(Color::Gray)),
+        Some(n) => Cell::from(n.to_string()).style(screen_style()),
+    };
+    let pulse_cell = |value: Option<usize>| match value {
+        None => Cell::from("?").style(colored_style(Color::Gray)),
+        Some(0) => Cell::from("0").style(colored_style(Color::Gray)),
+        Some(n) => Cell::from(n.to_string()).style(screen_style()),
+    };
 
     let rows: Vec<TableRow> = app
         .shown
@@ -618,55 +835,53 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
         .enumerate()
         .map(|(position, &i)| {
             let row = &app.view.rows[i];
-            let (state, _, phase_age) = row.activity_at(current);
+            let (state, _, _) = row.activity_at(current);
             let state_color = row_color(row, state);
-            let label = if full_path {
-                row.path.to_string_lossy().into_owned()
-            } else {
-                name(&row.path).to_owned()
-            };
-            let repository = if row.concern.is_some() {
-                format!("! {}", safe_text(&label))
-            } else {
-                safe_text(&label)
-            };
             let repository_style = if row.concern.is_some() {
                 colored_style(Color::Red).add_modifier(Modifier::BOLD)
             } else {
                 screen_style()
             };
-            let (push_text, push_color) = match row.push.as_ref() {
-                Some(push) if push.succeeded => ("OK", Color::Green),
-                Some(_) => ("FAIL", Color::Red),
-                None => ("—", Color::Gray),
-            };
-
-            let mut cells = vec![
-                Cell::from((position + 1).to_string()).style(screen_style()),
-                Cell::from(state.label()).style(colored_style(state_color)),
-                Cell::from(repository).style(repository_style),
-            ];
-            if show_branch {
-                let branch = row.git.as_ref().map_or("—", |g| {
-                    if g.branch.is_empty() {
-                        "—"
-                    } else {
-                        &g.branch
+            let git = row.git.as_ref();
+            let cells: Vec<Cell> = cols
+                .iter()
+                .map(|col| match col {
+                    Col::Index => Cell::from((position + 1).to_string()).style(screen_style()),
+                    Col::Status => Cell::from(state.label()).style(colored_style(state_color)),
+                    Col::Repository => {
+                        Cell::from(repository_label(row, full_path)).style(repository_style)
                     }
-                });
-                cells.push(Cell::from(safe_text(branch)).style(colored_style(Color::Cyan)));
-            }
-            if show_changes {
-                cells.push(Cell::from(change_counts(row)).style(screen_style()));
-            }
-            if show_delta {
-                cells.push(Cell::from(counts(row)).style(screen_style()));
-            }
-            if show_age {
-                let time = phase_age.map_or_else(|| "—".into(), age);
-                cells.push(Cell::from(time).style(screen_style()));
-            }
-            cells.push(Cell::from(push_text).style(colored_style(push_color)));
+                    Col::Modified => change_cell(git.map(|g| g.modified)),
+                    Col::Staged => change_cell(git.map(|g| g.staged)),
+                    Col::Untracked => change_cell(git.map(|g| g.untracked)),
+                    Col::Excluded => change_cell(git.map(|g| g.excluded)),
+                    Col::AheadBehind => Cell::from(counts(row)).style(screen_style()),
+                    Col::Updated => Cell::from(updated_age(row, now)).style(screen_style()),
+                    Col::Push => {
+                        let (text, color) = push_cell(row, now);
+                        Cell::from(text).style(colored_style(color))
+                    }
+                    Col::Owner => Cell::from(owner_cell(row)).style(screen_style()),
+                    Col::Commits1h => pulse_cell(git.map(|g| g.commits[0])),
+                    Col::Commits6h => pulse_cell(git.map(|g| g.commits[1])),
+                    Col::Commits24h => pulse_cell(git.map(|g| g.commits[2])),
+                    Col::GitSize => {
+                        let (text, color) = git_size_cell(row);
+                        Cell::from(text).style(colored_style(color))
+                    }
+                    Col::Touched => {
+                        let author = git.and_then(|g| {
+                            (g.tip.is_some() && !g.author.is_empty()).then(|| g.author.as_str())
+                        });
+                        match author {
+                            Some(author) => {
+                                Cell::from(safe_text(author)).style(colored_style(Color::Gray))
+                            }
+                            None => Cell::from("—").style(colored_style(Color::Gray)),
+                        }
+                    }
+                })
+                .collect();
             TableRow::new(cells).style(screen_style()).height(1)
         })
         .collect();
@@ -727,14 +942,12 @@ fn draw_legend(frame: &mut Frame<'_>, area: Rect) {
         Span::styled("no fresh evidence · ", dim),
         Span::styled("! ", colored_style(Color::Red).add_modifier(Modifier::BOLD)),
         Span::styled("review · ", dim),
-        Span::styled("A/B ", screen_style()),
-        Span::styled("ahead/behind · ", dim),
-        Span::styled("M/S/U ", screen_style()),
-        Span::styled("modified/staged/untracked · ", dim),
-        Span::styled("OK", colored_style(Color::Green)),
-        Span::styled("/", dim),
-        Span::styled("FAIL", colored_style(Color::Red)),
-        Span::styled(" last push", dim),
+        Span::styled("Updated ", screen_style()),
+        Span::styled("last-commit age · ", dim),
+        Span::styled("Push ", screen_style()),
+        Span::styled("last recorded result + age · ", dim),
+        Span::styled("— ", colored_style(Color::Gray)),
+        Span::styled("none", dim),
     ];
     let paragraph = Paragraph::new(Line::from(spans))
         .style(screen_style())
@@ -753,7 +966,8 @@ fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
     if let Some(&i) = app.table.selected().and_then(|i| app.shown.get(i)) {
         let row = &app.view.rows[i];
         let sampled = app.view.sampled;
-        let current = app.view.scheduler_current(crate::policy::timestamp_secs());
+        let now = crate::policy::timestamp_secs();
+        let current = app.view.scheduler_current(now);
         let (state, phase, phase_age) = row.activity_at(current);
         text.push(Line::styled(
             safe_text(name(&row.path)),
@@ -761,27 +975,61 @@ fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ));
         text.push(Line::from(safe_text(&row.path.to_string_lossy())));
         text.push(Line::from(format!(
-            "{} · {} · age {}",
+            "{} · {} · phase age {}",
             state.label(),
             phase,
             phase_age.map_or_else(|| "not measured".into(), age)
         )));
+        text.push(Line::from(format!(
+            "Updated: {} ago (last commit)",
+            updated_age(row, now)
+        )));
         if let Some(g) = &row.git {
             text.push(Line::from(format!(
-                "Branch {} → {} · A/B {}",
+                "Branch {} → {} · Ahead/Behind {}",
                 safe_text(&g.branch),
                 safe_text(g.upstream.as_deref().unwrap_or("no upstream")),
                 counts(row)
             )));
             text.push(Line::from(format!(
-                "Worktree candidates {} · staged {} · untracked {}",
-                g.modified, g.staged, g.untracked
+                "Modified {} · staged {} · untracked {} · excluded {}",
+                g.modified, g.staged, g.untracked, g.excluded
             )));
             if g.tip.is_some() {
                 text.push(Line::from(format!(
-                    "Commit {} ago · {}",
-                    age(sampled.saturating_sub(g.committed_at)),
+                    "Commit {} ago by {} · {}",
+                    compact_age(sampled.saturating_sub(g.committed_at)),
+                    safe_text(if g.author.is_empty() {
+                        "unknown"
+                    } else {
+                        &g.author
+                    }),
                     safe_text(&g.subject)
+                )));
+            }
+            text.push(Line::from(format!(
+                "Commits: {} in last 1h · {} in 6h · {} in 24h",
+                g.commits[0], g.commits[1], g.commits[2]
+            )));
+            text.push(Line::from(format!("Git size: {}", git_size_cell(row).0)));
+            {
+                let targets = g
+                    .push_legs
+                    .iter()
+                    .zip(g.push_forges.iter())
+                    .map(|(leg, forge)| format!("{} ({})", safe_text(leg), safe_text(forge)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                text.push(Line::from(format!(
+                    "Push to: {} · Owner: {}",
+                    if targets.is_empty() {
+                        "unknown".into()
+                    } else {
+                        targets
+                    },
+                    g.owner
+                        .as_deref()
+                        .map_or_else(|| "—".to_string(), safe_text)
                 )));
             }
         }
@@ -791,7 +1039,7 @@ fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 format!(
                     "Last observed push: {} · {} ago",
                     if p.succeeded { "OK" } else { "FAILED" },
-                    age(sampled.saturating_sub(p.attempted_at))
+                    compact_age(sampled.saturating_sub(p.attempted_at))
                 )
             },
         )));
@@ -821,4 +1069,4 @@ fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
     );
 }
 
-const HELP: &str = "Read-only monitor · no key changes repositories or daemon state.\n\n↑/↓ or j/k  Select a repository\nEnter / d   Open or close full-screen selected details\nPgUp/PgDn   Scroll help or details\nr           Refresh now (one observation at a time)\n? / h       Toggle this expanded legend (a short legend is always shown)\nEsc         Back; q or Ctrl-C quits\n\nA/B: local commits ahead/behind the tracked upstream; ?/? = unknown.\nQUEUED: observed admission wait, not a failed push. PENDING: work visible, no current queue evidence.\nWORKING/PUBLISHING: a fresh scheduler phase. BACKOFF: retrying later. BLOCKED: held by scheduler evidence. PAUSED: daemon paused.\n!: current review item. UNKNOWN: inspection or scheduler evidence missing.\nPush: last observed result, not a verdict on the current tip.\nWorktree candidates are stat-based without filters; use --table for the detailed one-shot diagnosis.\nEvents are session observations, not a persistent audit log.\nUse repos --table or --json without a terminal.";
+const HELP: &str = "Read-only monitor · no key changes repositories or daemon state.\n\n↑/↓ or j/k  Select a repository\nEnter / d   Open or close full-screen selected details\nPgUp/PgDn   Scroll help or details\nr           Refresh now (one observation at a time)\n? / h       Toggle this expanded legend (a short legend is always shown)\nEsc         Back; q or Ctrl-C quits\n\nAhead/Behind: local commits ahead of / behind the tracked upstream (left/right of the slash); ?/? = unknown.\nUpdated: age of the HEAD commit; the default order is newest Updated first (the print report's order).\nQUEUED: observed admission wait, not a failed push. PENDING: work visible, no current queue evidence.\nWORKING/PUBLISHING: a fresh scheduler phase. BACKOFF: retrying later. BLOCKED: held by scheduler evidence. PAUSED: daemon paused.\n!: current review item. UNKNOWN: inspection or scheduler evidence missing.\nPush: last observed result and how long ago it happened, not a verdict on the current tip.\nModified counts are stat-based without filters; use --table for the detailed one-shot diagnosis.\nEvents are session observations, not a persistent audit log.\nUse repos --table or --json without a terminal.";

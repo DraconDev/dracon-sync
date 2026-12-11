@@ -155,7 +155,16 @@ fn monitor_is_full_width_black_table_with_visible_legend() {
         .collect();
     let text = text.join("\n");
     assert!(text.contains("Repository"), "missing table header: {text}");
-    assert!(text.contains("M/S/U"), "missing changes column: {text}");
+    assert!(text.contains("Modified"), "missing changes column: {text}");
+    assert!(
+        text.contains("Ahead/Behind"),
+        "missing ahead/behind column: {text}"
+    );
+    assert!(text.contains("Updated"), "missing updated column: {text}");
+    assert!(
+        !text.contains("M/S/U"),
+        "abbreviated header returned: {text}"
+    );
     assert!(text.contains("Legend"), "missing visible legend: {text}");
     assert!(text.contains("CLEAN"), "missing legend states: {text}");
     assert_eq!(buffer.cell((0, 0)).expect("buffer cell").bg, Color::Black);
@@ -166,6 +175,22 @@ fn monitor_is_full_width_black_table_with_visible_legend() {
             .bg,
         Color::Black
     );
+}
+
+#[test]
+fn rows_sort_by_updated_descending_and_updated_age_matches() {
+    let mut older = row("/old", State::Clean, "a", None);
+    older.git.as_mut().unwrap().committed_at = 100;
+    let mut newer = row("/newer", State::Clean, "b", None);
+    newer.git.as_mut().unwrap().committed_at = 200;
+    let mut newest = row("/newest", State::Clean, "c", None);
+    newest.git.as_mut().unwrap().committed_at = 300;
+    let mut rows = vec![older, newest, newer];
+    model::sort_rows(&mut rows, "updated");
+    let paths: Vec<_> = rows.iter().map(|r| r.path.display().to_string()).collect();
+    assert_eq!(paths, vec!["/newest", "/newer", "/old"]);
+    assert_eq!(updated_age(&rows[0], 1000), "11m");
+    assert_eq!(updated_age(&rows[2], 1000), "15m");
 }
 
 #[test]
