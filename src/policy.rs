@@ -2248,7 +2248,9 @@ pub(crate) fn freeze_state(policy_path: &Path) -> Option<FreezeState> {
 /// Read the freeze marker without expiring or deleting it. Read-only report
 /// consumers such as the live TUI must not mutate operator pause state.
 pub(crate) fn freeze_state_readonly(policy_path: &Path) -> Option<FreezeState> {
-    freeze_state_impl(policy_path, false)
+    // Read-only consumers must not delete the marker, but they must also not
+    // present an expired pause as current daemon state.
+    freeze_state_impl(policy_path, false).filter(|state| state.age_secs <= FREEZE_MARKER_TTL_SECS)
 }
 
 fn freeze_state_impl(policy_path: &Path, expire_stale: bool) -> Option<FreezeState> {
