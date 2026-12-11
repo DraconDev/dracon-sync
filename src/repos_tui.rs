@@ -16,7 +16,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Cell, Paragraph, Row as TableRow, Table, TableState, Wrap},
     Frame, Terminal,
 };
 use std::{
@@ -42,6 +42,14 @@ const REFRESH: Duration = Duration::from_secs(4);
 const ROW_BUDGET: Duration = Duration::from_secs(24);
 const SPOOL_BUDGET: Duration = Duration::from_secs(20);
 const SPOOL_REFRESH: Duration = Duration::from_secs(60);
+
+fn screen_style() -> Style {
+    Style::default().fg(Color::White).bg(Color::Black)
+}
+
+fn colored_style(color: Color) -> Style {
+    Style::default().fg(color).bg(Color::Black)
+}
 
 type Observer<T> = Option<model::Job<T>>;
 
@@ -78,7 +86,7 @@ struct App {
     view: Snapshot,
     shown: Vec<usize>,
     selected: Option<PathBuf>,
-    list: ListState,
+    table: TableState,
     panel: Panel,
     scroll: u16,
     events: VecDeque<ObservedEvent>,
@@ -219,7 +227,7 @@ impl App {
             })
             .or_else(|| {
                 (!self.shown.is_empty()).then_some(
-                    self.list
+                    self.table
                         .selected()
                         .unwrap_or(0)
                         .min(self.shown.len().saturating_sub(1)),
@@ -230,7 +238,7 @@ impl App {
     }
 
     fn select(&mut self, index: Option<usize>) {
-        self.list.select(index);
+        self.table.select(index);
         let path = index
             .and_then(|i| self.shown.get(i))
             .map(|&i| self.view.rows[i].path.clone());
@@ -275,10 +283,10 @@ impl App {
                 self.scroll = self.scroll.saturating_add(5).min(80)
             }
             KeyCode::Up | KeyCode::Char('k') if self.panel == Panel::Monitor => {
-                self.select(self.list.selected().map(|i| i.saturating_sub(1)))
+                self.select(self.table.selected().map(|i| i.saturating_sub(1)))
             }
             KeyCode::Down | KeyCode::Char('j') if self.panel == Panel::Monitor => self.select(
-                self.list
+                self.table
                     .selected()
                     .map(|i| (i + 1).min(self.shown.len().saturating_sub(1))),
             ),
@@ -400,16 +408,25 @@ async fn event_loop(
     }
 }
 
+fn legend_height(area: Rect) -> u16 {
+    if area.height < 16 {
+        2
+    } else if area.width >= 224 {
+        3
+    } else if area.width >= 100 {
+        4
+    } else {
+        5
+    }
+}
+
 fn draw(frame: &mut Frame<'_>, app: &mut App, full_path: bool) {
     let area = frame.area();
-    let [head, body, events, foot] = Layout::vertical([
+    frame.render_widget(Block::default().style(screen_style()), area);
+    let [head, body, legend, foot] = Layout::vertical([
         Constraint::Length(if area.width < 85 { 7 } else { 5 }),
         Constraint::Min(1),
-        Constraint::Length(if app.panel == Panel::Monitor && area.height >= 19 {
-            5
-        } else {
-            0
-        }),
+        Constraint::Length(legend_height(area)),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -417,49 +434,25 @@ fn draw(frame: &mut Frame<'_>, app: &mut App, full_path: bool) {
     if app.panel == Panel::Help {
         frame.render_widget(
             Paragraph::new(HELP)
-                .block(Block::bordered().title(" Help / legend "))
+                .block(
+                    Block::bordered()
+                        .title(" Legend / help ")
+                        .style(screen_style()),
+                )
+                .style(screen_style())
                 .wrap(Wrap { trim: true })
                 .scroll((app.scroll, 0)),
             body,
         );
     } else if app.panel == Panel::Detail {
         draw_detail(frame, app, body);
-    } else if body.width >= 98 {
-        let [left, right] =
-            Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)])
-                .areas(body);
-        draw_list(frame, app, left, full_path);
-        draw_detail(frame, app, right);
     } else {
-        draw_list(frame, app, body, full_path);
+        draw_table(frame, app, body, full_path);
     }
-    if events.height > 0 {
-        let now = crate::policy::timestamp_secs();
-        let lines = if app.events.is_empty() {
-            vec![Line::from("No changes observed since the monitor opened")]
-        } else {
-            app.events
-                .iter()
-                .take(events.height.saturating_sub(2) as usize)
-                .map(|e| {
-                    Line::from(format!(
-                        "{} ago · {} · {} · {}",
-                        age(now.saturating_sub(e.stamp)),
-                        e.kind,
-                        safe_text(&e.name),
-                        safe_text(&e.detail)
-                    ))
-                })
-                .collect()
-        };
-        frame.render_widget(
-            Paragraph::new(lines).block(Block::bordered().title(" Recent observed events ")),
-            events,
-        );
-    }
+    draw_legend(frame, legend);
     frame.render_widget(
-        Paragraph::new(" q quit  ↑↓ select  Enter detail  r refresh  ? legend ")
-            .style(Style::default().fg(Color::Cyan)),
+        Paragraph::new(" q quit  ↑↓ select  Enter details  r refresh  ? expanded legend ")
+            .style(colored_style(Color::Cyan)),
         foot,
     );
 }
