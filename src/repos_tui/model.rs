@@ -11,7 +11,9 @@ use futures::StreamExt;
 use std::{
     path::{Path, PathBuf},
     process::Output,
+    thread,
 };
+use tokio::sync::oneshot;
 
 #[derive(Default)]
 pub(super) struct Snapshot {
@@ -317,6 +319,27 @@ fn activity(
         return (Pending, "no upstream comparison", None);
     }
     (Pending, "awaiting observation", None)
+}
+
+pub(super) fn spawn(
+    opts: Options,
+    measure_spools: bool,
+) -> Result<oneshot::Receiver<Result<Snapshot>>> {
+    let (sender, receiver) = oneshot::channel();
+    thread::Builder::new()
+        .name("dracon-sync-repos-observer".into())
+        .spawn(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(collect(&opts, measure_spools)),
+                Err(error) => Err(error.into()),
+            };
+            let _ = sender.send(result);
+        })
+        .context("start repository observer")?;
+    Ok(receiver)
 }
 
 pub(super) async fn collect(opts: &Options, measure_spools: bool) -> Result<Snapshot> {
