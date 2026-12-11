@@ -96,6 +96,9 @@ async fn cli(home: &Path, policy: &Path, args: &[&str]) -> std::process::Output 
         .env("XDG_STATE_HOME", home.join("state"))
         .env("DRACON_SYNC_POLICY", policy)
         .env("DRACON_SYNC_STATE_DIR", home.join("sync-state"))
+        // This unwatched fixture owns its subprocesses; the live daemon's
+        // orphan sweep must not cancel any of its normal commit hooks.
+        .env("DRACON_SYNC_PUSH_ISOLATION", "0")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("DRACON_SYNC_GIT_BIN")
