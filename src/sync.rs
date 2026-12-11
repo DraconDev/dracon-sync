@@ -13283,7 +13283,8 @@ trusted_authors = ["test"]
     fn bulk_deletion_fixture(tmp: &tempfile::TempDir, count: usize) -> (PathBuf, SyncPolicy) {
         use std::{io::Write, process::Stdio};
         let repo = init_test_repo(tmp, "bulk-deletion-epoch");
-        assert!(git_cmd(&repo, &["config", "core.hooksPath", ".git/hooks"]).status.success());
+        std::fs::create_dir(repo.join(".git/fixture-hooks")).unwrap();
+        assert!(git_cmd(&repo, &["config", "core.hooksPath", ".git/fixture-hooks"]).status.success());
         std::fs::write(repo.join("keep.txt"), b"old contents\n").unwrap();
         assert!(git_cmd(&repo, &["add", "--", "keep.txt"]).status.success());
         let blob = String::from_utf8(git_cmd(&repo, &["rev-parse", ":keep.txt"]).stdout).unwrap();
@@ -13297,7 +13298,8 @@ trusted_authors = ["test"]
         input.flush().unwrap();
         drop(input);
         assert!(child.wait().unwrap().success());
-        let base = git_cmd(&repo, &["-c", "commit.gpgSign=false", "commit", "-qm", "base"]);
+        assert!(git_cmd(&repo, &["config", "commit.gpgSign", "false"]).status.success());
+        let base = git_cmd(&repo, &["commit", "-q", "-m", "base"]);
         assert!(base.status.success(), "{}", String::from_utf8_lossy(&base.stderr));
         let mut policy: SyncPolicy = toml::from_str(r#"
             auto_push = false
