@@ -2242,6 +2242,16 @@ fn read_freeze_provenance(marker: &Path) -> Option<String> {
 /// effect [`freeze_reason`] has always had. `None` when sync is not
 /// frozen.
 pub(crate) fn freeze_state(policy_path: &Path) -> Option<FreezeState> {
+    freeze_state_impl(policy_path, true)
+}
+
+/// Read the freeze marker without expiring or deleting it. Read-only report
+/// consumers such as the live TUI must not mutate operator pause state.
+pub(crate) fn freeze_state_readonly(policy_path: &Path) -> Option<FreezeState> {
+    freeze_state_impl(policy_path, false)
+}
+
+fn freeze_state_impl(policy_path: &Path, expire_stale: bool) -> Option<FreezeState> {
     if env_freeze_enabled() {
         return Some(FreezeState {
             reason: "env DRACON_SYNC_FREEZE".to_string(),
@@ -2257,7 +2267,7 @@ pub(crate) fn freeze_state(policy_path: &Path) -> Option<FreezeState> {
             if let Ok(meta) = std::fs::metadata(&marker) {
                 if let Ok(modified) = meta.modified() {
                     if let Ok(age) = modified.elapsed() {
-                        if age.as_secs() > FREEZE_MARKER_TTL_SECS {
+                        if expire_stale && age.as_secs() > FREEZE_MARKER_TTL_SECS {
                             eprintln!(
                                 "⚠️ freeze marker at {} is stale ({:.0}h old, TTL {}s); auto-clearing to prevent indefinite pause",
                                 marker.display(),

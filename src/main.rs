@@ -304,6 +304,9 @@ enum Command {
         /// Use the legacy noninteractive table instead of the live TUI.
         #[arg(long)]
         table: bool,
+        /// Internal observe-only report mode used by the read-only TUI.
+        #[arg(long, hide = true)]
+        observe_only: bool,
     },
     /// Check daemon health (policy valid, daemon responsive, repos healthy).
     Health {
@@ -1334,6 +1337,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
             summary_by_severity,
             deep,
             table,
+            observe_only,
         } => {
             let filter = if only_concern {
                 RepoFilter::Concern
@@ -1372,6 +1376,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
                     summary_by_severity,
                     deep,
                     repo_name.as_deref(),
+                    observe_only,
                 )
                 .await?;
             }
