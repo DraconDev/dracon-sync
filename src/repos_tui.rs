@@ -636,7 +636,14 @@ fn git_size_cell(row: &Row) -> (String, Color) {
     let Some(g) = &row.git else {
         return ("?".into(), Color::Gray);
     };
-    let (label, color) = crate::report::size_label(g.git_size_bytes, false);
+    let (label, comfy_color) = crate::report::size_label(g.git_size_bytes, false);
+    let color = match comfy_color {
+        comfy_table::Color::Red => Color::Red,
+        comfy_table::Color::Yellow => Color::Yellow,
+        comfy_table::Color::White => Color::White,
+        comfy_table::Color::DarkGrey => Color::DarkGray,
+        _ => Color::Gray,
+    };
     if g.has_modules {
         if let Some(bytes) = g.git_size_bytes {
             return (format!("{}+?", compact_size(bytes)), color);
