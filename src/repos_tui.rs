@@ -43,12 +43,32 @@ const ROW_BUDGET: Duration = Duration::from_secs(24);
 const SPOOL_BUDGET: Duration = Duration::from_secs(20);
 const SPOOL_REFRESH: Duration = Duration::from_secs(60);
 
+// Dark slate-teal theme. Green is reserved for completed, successful
+// actions (a recorded push that worked); neutral converged rows read as
+// slate, in-flight work reads as teal, waiting as amber, and only
+// failures/blocks read as red.
+const BG_DARK: Color = Color::Rgb(9, 15, 19);
+const FG_SOFT: Color = Color::Rgb(226, 232, 240);
+const TEAL: Color = Color::Rgb(45, 212, 191);
+const TEAL_DIM: Color = Color::Rgb(32, 120, 112);
+const POSITIVE: Color = Color::Rgb(74, 222, 128);
+const AMBER: Color = Color::Rgb(251, 191, 36);
+const ORANGE: Color = Color::Rgb(251, 146, 60);
+const RED_SEM: Color = Color::Rgb(248, 113, 113);
+const VIOLET: Color = Color::Rgb(167, 139, 250);
+const SLATE_CLEAN: Color = Color::Rgb(148, 163, 184);
+const GRAY_DIM: Color = Color::Rgb(100, 116, 139);
+
 fn screen_style() -> Style {
-    Style::default().fg(Color::White).bg(Color::Black)
+    Style::default().fg(FG_SOFT).bg(BG_DARK)
 }
 
 fn colored_style(color: Color) -> Style {
-    Style::default().fg(color).bg(Color::Black)
+    Style::default().fg(color).bg(BG_DARK)
+}
+
+fn border_style() -> Style {
+    colored_style(TEAL_DIM)
 }
 
 type Observer<T> = Option<model::Job<T>>;
@@ -551,13 +571,18 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
 fn row_color(row: &Row, state: State) -> Color {
     if row.concern.is_some() {
-        return Color::Red;
+        return RED_SEM;
     }
     match state {
-        State::Clean => Color::Green,
-        State::Working | State::Publishing => Color::Cyan,
-        State::Unknown => Color::Gray,
-        _ => Color::Yellow,
+        // Converged is the neutral resting state, not an action: slate,
+        // so green keeps meaning "a push just succeeded" in the Push cell.
+        State::Clean => SLATE_CLEAN,
+        State::Pending | State::Queued => AMBER,
+        State::Working | State::Publishing => TEAL,
+        State::Retrying => ORANGE,
+        State::Blocked => RED_SEM,
+        State::Paused => VIOLET,
+        State::Unknown => GRAY_DIM,
     }
 }
 fn counts(row: &Row) -> String {
@@ -598,12 +623,12 @@ fn push_cell(row: &Row, now: u64) -> (String, Color) {
                 compact_age(now.saturating_sub(push.attempted_at))
             ),
             if push.succeeded {
-                Color::Green
+                POSITIVE
             } else {
-                Color::Red
+                RED_SEM
             },
         ),
-        None => ("— unknown".into(), Color::Gray),
+        None => ("— unknown".into(), GRAY_DIM),
     }
 }
 
@@ -634,15 +659,15 @@ fn compact_size(bytes: u64) -> String {
 
 fn git_size_cell(row: &Row) -> (String, Color) {
     let Some(g) = &row.git else {
-        return ("?".into(), Color::Gray);
+        return ("?".into(), GRAY_DIM);
     };
     let (label, comfy_color) = crate::report::size_label(g.git_size_bytes, false);
     let color = match comfy_color {
-        comfy_table::Color::Red => Color::Red,
-        comfy_table::Color::Yellow => Color::Yellow,
-        comfy_table::Color::White => Color::White,
-        comfy_table::Color::DarkGrey => Color::DarkGray,
-        _ => Color::Gray,
+        comfy_table::Color::Red => RED_SEM,
+        comfy_table::Color::Yellow => AMBER,
+        comfy_table::Color::White => FG_SOFT,
+        comfy_table::Color::DarkGrey => GRAY_DIM,
+        _ => GRAY_DIM,
     };
     if g.has_modules {
         if let Some(bytes) = g.git_size_bytes {
