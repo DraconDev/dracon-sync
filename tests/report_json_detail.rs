@@ -1,7 +1,7 @@
 //! Named repository diagnostics agree across human and JSON output.
 use std::{path::Path, process::Command, time::Duration};
 
-fn git(repo: &Path, args: &[&str]) {
+fn git(repo: &Path, args: &[&str]) -> Vec<u8> {
     let mut command = Command::new("git");
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
@@ -18,9 +18,10 @@ fn git(repo: &Path, args: &[&str]) {
         .unwrap();
     assert!(
         result.status.success(),
-        "{}",
+        "{args:?}: {}",
         String::from_utf8_lossy(&result.stderr)
     );
+    result.stdout
 }
 
 #[tokio::test]
@@ -125,6 +126,19 @@ async fn first_commit_guard_refusal_and_successful_retry_are_local_not_push_fail
     git(&repo, &["config", "user.name", "DraconDev"]);
     git(&repo, &["config", "user.email", "dracsharp@gmail.com"]);
     git(&repo, &["config", "commit.gpgsign", "false"]);
+    let hooks_path = repo.join(".git/hooks");
+    std::fs::create_dir_all(&hooks_path).unwrap();
+    git(
+        &repo,
+        &["config", "core.hooksPath", hooks_path.to_str().unwrap()],
+    );
+    let hook = hooks_path.join("pre-commit");
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nset -eu\ntest -f .git/fixture-inventory\n: > .git/fixture-hook-ran\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(repo.join("first.txt"), "staged intent\n").unwrap();
     git(&repo, &["add", "--", "first.txt"]);
     std::fs::write(repo.join("first.txt"), "later worktree edit\n").unwrap();
@@ -164,13 +178,15 @@ printf '%s\n' '{"ok":true,"code":"OK"}'
         .contains("awaiting first commit"));
 
     let index = std::fs::read(repo.join(".git/index")).unwrap();
-    let attempt = || cli(home, &policy, &["sync-now", repo.to_str().unwrap()]);
+    let attempt_args = ["sync-now", repo.to_str().unwrap()];
+    let attempt = || cli(home, &policy, &attempt_args);
     let refused = attempt().await;
     assert!(
         String::from_utf8_lossy(&refused.stderr).contains("no inventory record applies"),
         "{refused:?}"
     );
     assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index);
+    assert!(!repo.join(".git/fixture-hook-ran").exists());
 
     let blocked = json().await;
     assert_eq!(blocked["health"]["current"], "blocked", "{blocked}");
@@ -202,9 +218,12 @@ printf '%s\n' '{"ok":true,"code":"OK"}'
     }
 
     std::fs::write(repo.join(".git/fixture-inventory"), "binding validated\n").unwrap();
-    attempt().await;
-    git(&repo, &["rev-parse", "--verify", "HEAD"]);
+    let retry = attempt().await;
     let landed = json().await;
+    assert_ne!(
+        landed["last_hash"], "-",
+        "retry did not create a root: {retry:?}; {landed}"
+    );
     assert_ne!(
         landed["health"]["current"], "awaiting_first_commit",
         "{landed}"
@@ -217,16 +236,10 @@ printf '%s\n' '{"ok":true,"code":"OK"}'
     assert!(landed["health"].get("last_push").is_none());
     assert!(!home.join("sync-state/push-history").exists());
     assert!(!repo.join(".git/dracon-first-commit-guard.json").exists());
+    assert!(repo.join(".git/fixture-hook-ran").exists());
     assert_eq!(
         std::fs::read(repo.join("first.txt")).unwrap(),
         b"later worktree edit\n"
     );
-    let committed = Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args(["show", "HEAD:first.txt"])
-        .output()
-        .unwrap();
-    assert!(committed.status.success());
-    assert_eq!(committed.stdout, b"staged intent\n");
+    assert_eq!(git(&repo, &["show", "HEAD:first.txt"]), b"staged intent\n");
 }

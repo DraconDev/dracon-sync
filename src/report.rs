@@ -2819,16 +2819,18 @@ pub(crate) fn repo_hint(flags: &[String], warn: bool, concern: bool) -> String {
     if flags.iter().any(|f| f == "INTENTIONAL_NO_UPSTREAM") {
         return "intentional legacy isolation, no upstream configured".to_string();
     }
-    if flags.iter().any(|f| f == "NO_ORIGIN") {
-        return "no remote configured (cannot push)".to_string();
+    let no_remote = flags.iter().any(|flag| flag == "NO_ORIGIN");
+    // An unborn branch does not need tracking until it has something to push.
+    if flags.iter().any(|flag| flag == "EMPTY_REPO") {
+        return if no_remote {
+            "no commits yet — awaiting first commit; no remote configured"
+        } else {
+            "no commits yet — awaiting first commit"
+        }
+        .to_owned();
     }
-    // ADDED 2026-07-21 (v0.112.29): EMPTY_REPO overrides the
-    // NO_UPSTREAM hint. An empty repo's "no upstream" is expected
-    // (the operator hasn't committed yet), so the "set upstream" hint
-    // would be misleading — `git push -u origin HEAD` fails with
-    // "src refspec HEAD does not match any" on an empty repo.
-    if flags.iter().any(|f| f == "EMPTY_REPO") {
-        return "no commits yet — awaiting first commit".to_string();
+    if no_remote {
+        return "no remote configured (cannot push)".to_owned();
     }
     if flags.iter().any(|f| f == "NO_UPSTREAM") {
         // CHANGED 2026-06-20: the original hint "run dracon-sync repair concerns
@@ -3494,18 +3496,9 @@ fn push_observation(
         ])
         .arg(&tracking_ref)
         .output();
-    let confirmed = logged
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| {
-            confirmed_push_at(
-                &output.stdout,
-                &tracking_ref,
-                head,
-                observed.attempted_at,
-                timestamp_secs(),
-            )
-        });
+    let confirmed = logged.ok().filter(|output| output.status.success()).and_then(|output| {
+        confirmed_push_at(&output.stdout, &tracking_ref, head, observed.attempted_at, timestamp_secs())
+    });
     if let Some(at) = confirmed {
         observed.attempted_at = at;
         observed.succeeded = true;
@@ -4279,10 +4272,7 @@ fn apply_report_scheduler_snapshot(
             evidence.publication_phase == Some(crate::daemon::scheduler_evidence::Phase::Pushing)
         })
         .map(|(path, evidence)| {
-            let name = path
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy();
+            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
             match evidence.publication_secs {
                 Some(age) => format!("{name} {age}s"),
                 None => name.into_owned(),
@@ -5809,10 +5799,7 @@ fn print_repos_vertical(
         );
         println!("{gutter}push-to:   {push_to_text}");
         if let Some(owner) = &row.github_owner {
-            println!(
-                "{gutter}github:    {}",
-                colorize(owner, github_owner_color(owner))
-            );
+            println!("{gutter}github:    {}", colorize(owner, github_owner_color(owner)));
         }
         println!("{gutter}push:      {push_styled}");
         let (git_size, git_color) = size_cell_text(
@@ -7465,7 +7452,8 @@ fn rich_kept_columns(
 
 fn show_mirror_lag(rows: &[RepoReportRow]) -> bool {
     rows.iter().any(|row| {
-        row.push_to_remotes.len() > 1 || row.health.mirror_unpublished.values().any(|lag| *lag > 0)
+        row.push_to_remotes.len() > 1
+            || row.health.mirror_unpublished.values().any(|lag| *lag > 0)
     })
 }
 
@@ -7842,10 +7830,11 @@ fn build_repos_rich_table_with_hidden(
             chg(row.excluded_dirty),
             Cell::new(ab_text).fg(ab_color),
             Cell::new(push_text).fg(push_color),
-            Cell::new(rem_text).fg(row
-                .github_owner
-                .as_deref()
-                .map_or(Color::Cyan, github_owner_color)),
+            Cell::new(rem_text).fg(
+                row.github_owner
+                    .as_deref()
+                    .map_or(Color::Cyan, github_owner_color),
+            ),
             pulse(row.commits_1h),
             pulse(row.commits_6h),
             pulse(row.commits_24h),
@@ -10571,24 +10560,12 @@ mod tests {
     fn only_newer_origin_push_for_the_current_tip_supersedes_failure() {
         let tracking_ref = "refs/remotes/origin/main";
         let push = b"current\trefs/remotes/origin/main@{20}\tupdate by push\n";
-        assert_eq!(
-            confirmed_push_at(push, tracking_ref, "current", 10, 30),
-            Some(20)
-        );
-        assert_eq!(
-            confirmed_push_at(push, tracking_ref, "current", 21, 30),
-            None
-        );
-        assert_eq!(
-            confirmed_push_at(push, tracking_ref, "current", 10, 19),
-            None
-        );
+        assert_eq!(confirmed_push_at(push, tracking_ref, "current", 10, 30), Some(20));
+        assert_eq!(confirmed_push_at(push, tracking_ref, "current", 21, 30), None);
+        assert_eq!(confirmed_push_at(push, tracking_ref, "current", 10, 19), None);
         assert_eq!(confirmed_push_at(push, tracking_ref, "other", 10, 30), None);
         let fetch = b"current\trefs/remotes/origin/main@{20}\tfetch: fast-forward\n";
-        assert_eq!(
-            confirmed_push_at(fetch, tracking_ref, "current", 10, 30),
-            None
-        );
+        assert_eq!(confirmed_push_at(fetch, tracking_ref, "current", 10, 30), None);
     }
 
     #[test]
@@ -13003,9 +12980,9 @@ mod tests {
         };
         apply_report_scheduler_snapshot(&mut rows, Some(&snapshot), 100);
         assert_eq!(rows[0].health.current, current_health::Current::Queued);
-        assert!(rich_hint_link_out(&rows, 180).unwrap().contains(
-            "waiting for publication admission (615s) · active push: ai-auto-writer 420s"
-        ));
+        assert!(rich_hint_link_out(&rows, 180)
+            .unwrap()
+            .contains("waiting for publication admission (615s) · active push: ai-auto-writer 420s"));
     }
 
     #[test]
@@ -13544,10 +13521,7 @@ mod tests {
         let (table, hidden) = build_repos_rich_table_with_hidden(&[row], false, 200);
         let rendered = table.to_string();
         assert!(!rendered.contains("MIRROR LAG"), "{rendered}");
-        assert!(
-            rendered.contains("A/B") && rendered.contains("↑3"),
-            "{rendered}"
-        );
+        assert!(rendered.contains("A/B") && rendered.contains("↑3"), "{rendered}");
         assert!(rendered.contains("OWNER"), "{rendered}");
         assert!(rendered.contains("🐙 dracon-uk"), "{rendered}");
         assert!(hidden.is_empty(), "{hidden:?}");
@@ -17958,8 +17932,7 @@ mod v011321_tests {
     #[test]
     fn active_publication_replaces_generic_repair_advice_and_keeps_diagnostics() {
         use super::current_health::Current;
-        let generic =
-            "run dracon-sync repair concerns --apply (push or rewrite); GitHub pack guard clear";
+        let generic = "run dracon-sync repair concerns --apply (push or rewrite); GitHub pack guard clear";
         let expected = "local commits await daemon publication; GitHub pack guard clear";
         let failure = "last push failed for this revision: hook refused";
         for current in [

@@ -2014,10 +2014,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(
-            !pending,
-            "a stale post-commit hook must not create follow-up work"
-        );
+        assert!(!pending, "a stale post-commit hook must not create follow-up work");
         assert_eq!(
             git(repo, &["show", "HEAD:file"], None)
                 .await
