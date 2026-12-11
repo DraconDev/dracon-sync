@@ -1354,13 +1354,15 @@ async fn run_cli(cli: Cli) -> Result<()> {
                 || summary_by_severity
                 || deep;
             if !legacy_render {
-                repos_tui::run(
-                    repo_name.as_deref(),
+                repos_tui::run(repos_tui::Options {
+                    policy: policy_path.clone(),
+                    repo: repo_name.clone(),
+                    filter: filter_name.clone(),
+                    sort: sort.clone(),
                     only_concern,
                     only_warn,
-                    filter_name.as_deref(),
-                    &sort,
-                )
+                    full_path,
+                })
                 .await?;
             } else {
                 run_repos_report(
