@@ -598,10 +598,10 @@ pub(crate) struct SyncPolicy {
     ///
     /// By default mixed epochs allow 10,000 paths; deletion-only epochs can
     /// remove up to 150,000 because they do not stage new payloads. An explicit
-    /// limit still applies to both; explicit zero disables the captured count
-    /// limit. The automatic deletion lane has its own hard resource bounds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) max_captured_staged_files: Option<usize>,
+    /// limit still applies to both; zero disables the captured count limit.
+    /// The automatic deletion lane has its own hard resource bounds.
+    #[serde(default = "default_max_captured_staged_files")]
+    pub(crate) max_captured_staged_files: usize,
 
     /// Auto-resolve unmerged index entries when the working tree
     /// matches HEAD (the "ours" side of the merge). When true, the
@@ -1601,20 +1601,20 @@ impl SyncPolicy {
     /// materialization bounded. Per-file eligibility (excluded paths, oversized
     /// blobs) is enforced independently and unchanged.
     pub(crate) fn captured_stage_limit(&self) -> usize {
-        self.resolve_captured_limit(default_max_captured_staged_files())
+        if self.max_captured_staged_files == 0 {
+            usize::MAX
+        } else {
+            self.max_captured_staged_files
+        }
     }
 
     pub(crate) const MAX_BULK_DELETIONS: usize = 150_000;
 
     pub(crate) fn captured_deletion_limit(&self) -> usize {
-        self.resolve_captured_limit(Self::MAX_BULK_DELETIONS)
-    }
-
-    fn resolve_captured_limit(&self, default: usize) -> usize {
-        match self.max_captured_staged_files {
-            Some(0) => usize::MAX,
-            Some(limit) => limit,
-            None => default,
+        if self.max_captured_staged_files == 0 {
+            usize::MAX
+        } else {
+            self.max_captured_staged_files.min(Self::MAX_BULK_DELETIONS)
         }
     }
 
@@ -2358,7 +2358,7 @@ pub(crate) fn test_sync_policy() -> SyncPolicy {
         auto_github_private_account: "DraconDev".to_string(),
         max_stage_file_bytes: 100 * 1024 * 1024,
         max_stage_batch_files: default_max_stage_batch_files(),
-        max_captured_staged_files: None,
+        max_captured_staged_files: default_max_captured_staged_files(),
         auto_resolve_unmerged: default_auto_resolve_unmerged(),
         push_debounce_secs: default_push_debounce_secs(),
         untracked_warn_threshold: default_untracked_warn_threshold(),
