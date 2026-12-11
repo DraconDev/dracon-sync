@@ -1,5 +1,7 @@
 //! Read-only live repository monitor for `dracon-sync repos`.
 mod model;
+#[cfg(test)]
+mod tests;
 
 use anyhow::{Context, Result};
 use crossterm::{
