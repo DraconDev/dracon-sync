@@ -7025,11 +7025,7 @@ async fn oldest_dirty_change_secs_core(
             .ok()
             .filter(|output| output.status.success())
             .and_then(|output| {
-                let secs = std::str::from_utf8(&output.stdout)
-                    .ok()?
-                    .trim()
-                    .parse()
-                    .ok()?;
+                let secs = std::str::from_utf8(&output.stdout).ok()?.trim().parse().ok()?;
                 std::time::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
             });
             match (repo.join(rel).join(".git").exists(), logged) {

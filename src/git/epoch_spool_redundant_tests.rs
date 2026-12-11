@@ -528,11 +528,9 @@ async fn aggressive_reclaim_rescues_opaque_producer_endpoint_before_removal() {
     let manifest = fs::read_to_string(record.join("manifest.json")).unwrap();
     assert!(manifest.contains("opaque-producer-endpoints"));
     assert!(
-        fs::read_dir(record).unwrap().any(|entry| entry
+        fs::read_dir(record)
             .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with("payload-")),
+            .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("payload-")),
         "rescue record must retain the opaque bytes"
     );
 }
@@ -958,9 +956,7 @@ fn expire_cooldown(repo: &Path) {
 
 async fn reap_one(repo: &Path) -> usize {
     expire_cooldown(repo);
-    reap_limited(repo, 1, 30, 1, true, false, true)
-        .await
-        .removed
+    reap_limited(repo, 1, 30, 1, true, false, true).await.removed
 }
 
 /// A second spool of the same fixture repository, provably redundant.

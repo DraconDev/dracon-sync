@@ -4,8 +4,8 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
+use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 struct PublicationSlots {
@@ -154,9 +154,7 @@ impl Fixture {
                 .unwrap()
             });
             let work = crate::git::push_resources::with_test_publication_lanes(
-                primary,
-                heavy,
-                Box::pin(work),
+                primary, heavy, Box::pin(work),
             );
             if daemon {
                 crate::git::push_resources::daemon_scope(policy_path, Box::pin(work)).await
@@ -423,11 +421,7 @@ async fn assert_failed_pin(daemon: bool) {
         fixture
             .wait_for("failed-pin/.git/dracon-sync.publication.json", 20)
             .await;
-        std::fs::write(
-            fixture.repo.join("admitted"),
-            "edit during admission wait\n",
-        )
-        .unwrap();
+        std::fs::write(fixture.repo.join("admitted"), "edit during admission wait\n").unwrap();
         Some(fixture.wait_for_tip_after(&planned).await)
     } else {
         None
@@ -471,14 +465,8 @@ async fn assert_failed_pin(daemon: bool) {
     assert_eq!(failure.destination_managed, daemon);
     assert_eq!(failure.failed_tip.as_deref(), Some(attempted.as_str()));
     assert_eq!(failure.consecutive_failures, 1);
-    assert!(crate::daemon::current_publication_failure(
-        &failure,
-        Some(&attempted)
-    ));
-    assert!(!crate::daemon::current_publication_failure(
-        &failure,
-        Some(&newer)
-    ));
+    assert!(crate::daemon::current_publication_failure(&failure, Some(&attempted)));
+    assert!(!crate::daemon::current_publication_failure(&failure, Some(&newer)));
     assert_eq!(
         crate::daemon::stuck_decision(&failure, failure.last_error_at, 1, 300, Some(&newer)),
         crate::daemon::StuckDecision::Retry,
@@ -550,10 +538,7 @@ async fn unpublished_tip_from_another_process_is_rediscovered() {
     assert_ne!(external_tip, baseline);
     assert_eq!(fixture.remote_tip(), "");
     // The daemon has no queued request for it; only inspection of real state.
-    let outcome = fixture
-        .sync(&local, &PublicationSlots::new())
-        .join(90)
-        .await;
+    let outcome = fixture.sync(&local, &PublicationSlots::new()).join(90).await;
     fixture.publication_released(30).await;
     assert_eq!(
         fixture.remote_tip(),

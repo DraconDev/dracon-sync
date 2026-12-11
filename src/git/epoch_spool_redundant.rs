@@ -348,30 +348,18 @@ fn rescue_opaque_producer_files(
         }
         let file = options.open(source)?;
         let metadata = file.metadata()?;
-        ensure!(
-            metadata.is_file(),
-            "opaque producer endpoint is not a regular file"
-        );
-        ensure!(
-            metadata.len() <= limit,
-            "opaque producer endpoint exceeds rescue budget"
-        );
+        ensure!(metadata.is_file(), "opaque producer endpoint is not a regular file");
+        ensure!(metadata.len() <= limit, "opaque producer endpoint exceeds rescue budget");
         let mut bytes = Vec::new();
         file.take(limit + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() as u64 == metadata.len(),
-            "producer endpoint changed during rescue"
-        );
+        ensure!(bytes.len() as u64 == metadata.len(), "producer endpoint changed during rescue");
         remaining -= bytes.len() as u64;
         let mut digest = Sha256::new();
         digest.update(&bytes);
         let target = temp.path().join(format!("payload-{index:04}"));
         fs::write(&target, &bytes)?;
         File::open(&target)?.sync_all()?;
-        ensure!(
-            fs::read(&target)? == bytes,
-            "opaque rescue copy did not verify"
-        );
+        ensure!(fs::read(&target)? == bytes, "opaque rescue copy did not verify");
         manifest.push(serde_json::json!({
             "source_name": source.file_name().map(|name| name.as_encoded_bytes().to_vec()),
             "bytes": bytes.len(),
@@ -1449,10 +1437,7 @@ async fn remove_if_redundant(
         }));
     }
     append_ledger(gitdir, &intent)?;
-    ensure!(
-        owner.still_owned() && !protected(spool),
-        "spool retention changed after rescue"
-    );
+    ensure!(owner.still_owned() && !protected(spool), "spool retention changed after rescue");
     fs::remove_dir_all(spool).context("spool removal failed; spool preserved")?;
     File::open(gitdir)?
         .sync_all()
@@ -1493,14 +1478,7 @@ pub(super) async fn reap_for_operator(
     op_timeout_secs: u64,
     aggressive: bool,
 ) -> usize {
-    drain_for_operator(
-        repo,
-        max_age_secs,
-        op_timeout_secs,
-        aggressive,
-        MAX_REDUNDANT_SPOOLS_PER_PASS,
-    )
-    .await
+    drain_for_operator(repo, max_age_secs, op_timeout_secs, aggressive, MAX_REDUNDANT_SPOOLS_PER_PASS).await
 }
 
 async fn drain_for_operator(
@@ -1512,15 +1490,7 @@ async fn drain_for_operator(
 ) -> usize {
     let mut removed = 0;
     for _ in 0..8 {
-        let pass = reap_limited(
-            repo,
-            max_age_secs,
-            op_timeout_secs,
-            pass_limit,
-            true,
-            aggressive,
-            false,
-        )
+        let pass = reap_limited(repo, max_age_secs, op_timeout_secs, pass_limit, true, aggressive, false)
         .await;
         removed += pass.removed;
         if !pass.can_continue() {
@@ -1716,8 +1686,7 @@ async fn reap_limited(
                     progress.deferred -= 1;
                     refused += 1;
                     if apply && error.downcast_ref::<PassUnavailable>().is_none() {
-                        progress.memoized +=
-                            usize::from(remember_refusal(spool, &error, &fingerprint));
+                        progress.memoized += usize::from(remember_refusal(spool, &error, &fingerprint));
                     }
                     // CHANGED 2026-11-13: one line per spool per pass came to
                     // ~55,000 journal lines a day (the memo is in-memory, so
