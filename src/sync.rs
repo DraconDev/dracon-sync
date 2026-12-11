@@ -4273,6 +4273,27 @@ async fn publish_backlog_after_index_deferral(
     Ok(Some(SyncOutcome::Blocked))
 }
 
+// Prefer new files in an oversubscribed regular batch so generated output
+// cannot sit behind an older tracked-edit backlog. Tracked changes fill any
+// remaining slots, preserving input order within each class.
+fn select_regular_batch(
+    entries: Vec<&dracon_git::types::DiffFile>,
+    slots: usize,
+) -> Vec<&dracon_git::types::DiffFile> {
+    if entries.len() <= slots {
+        return entries;
+    }
+    let (added, tracked): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .partition(|entry| entry.status == dracon_git::types::FileStatus::Added);
+    let take_added = added.len().min(slots);
+    added
+        .into_iter()
+        .take(take_added)
+        .chain(tracked.into_iter().take(slots - take_added))
+        .collect()
+}
+
 const BULK_DELETE_MIN: usize = 101;
 
 async fn stage_commit_and_push(
@@ -4365,9 +4386,11 @@ async fn stage_commit_and_push(
                 .iter()
                 .map(|e| e.path.to_string_lossy().to_string())
                 .collect();
-            let regular_paths: Vec<String> = regular_entries
-                .iter()
-                .map(|e| e.path.to_string_lossy().to_string())
+            let max_batch = policy.stage_batch_limit().min(policy.captured_stage_limit());
+            let regular_slots = max_batch.saturating_sub(gitlink_paths.len());
+            let regular_paths: Vec<String> = select_regular_batch(regular_entries, regular_slots)
+                .into_iter()
+                .map(|entry| entry.path.to_string_lossy().into_owned())
                 .collect();
 
             // FIX (2026-06-19, goal mqli43u6-tg3lcf): limit the number of files
@@ -4389,9 +4412,6 @@ async fn stage_commit_and_push(
             // non-recursive index entries that drive the parent's submodule-
             // gitlink convergence); regular files fill the remainder. Deferred
             // entries stay dirty and are picked up by the next cycle.
-            // Don't manufacture a staged index that the subsequent epoch
-            // would permanently refuse, including on an unlimited content turn.
-            let max_batch = policy.stage_batch_limit().min(policy.captured_stage_limit());
             let total_to_stage = regular_paths.len() + gitlink_paths.len();
             let (regular_paths, gitlink_paths) = if total_to_stage > max_batch {
                 eprintln!(
@@ -13447,13 +13467,54 @@ trusted_authors = ["test"]
         let tmp = tempfile::tempdir().unwrap();
         let (repo, mut policy) = bulk_deletion_fixture(&tmp, 440);
         policy.max_captured_staged_files = Some(220);
-        std::fs::write(repo.join("new.txt"), b"not starved\n").unwrap();
+        for number in 0..120 {
+            std::fs::write(
+                repo.join(format!("new-{number:03}.txt")),
+                b"new writer payload\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(repo.join("keep.txt"), b"older tracked edit\n").unwrap();
         bulk_fixture_sync(&repo, &policy).await.unwrap();
         assert_eq!(bulk_fixture_delta(&repo), (220, 0, 0));
         bulk_fixture_sync(&repo, &policy).await.unwrap();
-        assert_eq!(bulk_fixture_delta(&repo), (0, 1, 0));
+        assert_eq!(bulk_fixture_delta(&repo), (0, 100, 0));
         bulk_fixture_sync(&repo, &policy).await.unwrap();
         assert_eq!(bulk_fixture_delta(&repo), (220, 0, 0));
+        bulk_fixture_sync(&repo, &policy).await.unwrap();
+        assert_eq!(bulk_fixture_delta(&repo), (0, 20, 1));
+    }
+
+    #[test]
+    fn regular_batches_reserve_slots_for_new_and_tracked_paths() {
+        use dracon_git::types::{DiffFile, FileStatus};
+        let entries: Vec<_> = (0..200)
+            .map(|n| {
+                let status = if n < 100 {
+                    FileStatus::Modified
+                } else {
+                    FileStatus::Added
+                };
+                DiffFile::new(PathBuf::from(format!("{n:03}.txt")), status)
+            })
+            .collect();
+        let select = |slots| select_regular_batch(entries.iter().collect(), slots);
+        let batch = select(100);
+        assert_eq!(batch.len(), 100);
+        assert_eq!(
+            batch
+                .iter()
+                .filter(|entry| entry.status == FileStatus::Added)
+                .count(),
+            100
+        );
+        assert!(select(0).is_empty());
+        let all = select(usize::MAX);
+        assert_eq!(all.len(), entries.len());
+        assert!(all
+            .iter()
+            .zip(entries.iter())
+            .all(|(a, b)| { a.path == b.path && a.status == b.status }));
     }
 
     #[cfg(unix)]
