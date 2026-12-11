@@ -600,7 +600,7 @@ pub(crate) struct SyncPolicy {
     /// remove up to 150,000 because they do not stage new payloads. An explicit
     /// limit still applies to both; explicit zero disables the captured count
     /// limit. The automatic deletion lane has its own hard resource bounds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub(crate) max_captured_staged_files: Option<usize>,
 
     /// Auto-resolve unmerged index entries when the working tree
@@ -2530,6 +2530,7 @@ mod tests {
         "incident_ledger_max_lines",
         "max_push_blob_bytes",
         "max_stage_batch_files",
+        "max_captured_staged_files",
         "max_stage_file_bytes",
         "min_commit_interval_secs",
         "publish_targets",
