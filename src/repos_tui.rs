@@ -77,7 +77,13 @@ pub(crate) async fn run(
     sort: &str,
 ) -> Result<()> {
     anyhow::ensure!(io::stdout().is_terminal(), "the live TUI needs an interactive terminal; use `dracon-sync repos --table` or `--json` when output is redirected");
-    let mut args = vec!["repos".to_owned(), "--json".to_owned(), "--sort".to_owned(), sort.to_owned()];
+    let mut args = vec![
+        "repos".to_owned(),
+        "--json".to_owned(),
+        "--observe-only".to_owned(),
+        "--sort".to_owned(),
+        sort.to_owned(),
+    ];
     if let Some(repo) = repo {
         args.extend([repo.to_owned()]);
     }
