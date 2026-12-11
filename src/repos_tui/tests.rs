@@ -6,6 +6,11 @@ fn row(path: &str, state: State, tip: &str, push: Option<(u64, bool)>) -> Row {
         path: path.into(),
         git: Some(model::GitObservation {
             tip: Some(tip.into()),
+            delta: Some(if state == State::Clean {
+                (0, 0)
+            } else {
+                (1, 0)
+            }),
             ..Default::default()
         }),
         state,
@@ -32,17 +37,24 @@ fn snapshot(rows: Vec<Row>) -> Snapshot {
 
 #[test]
 fn observation_tracks_stable_path_and_distinguishes_transition_from_failure() {
+    let opts = Options::default();
     let mut app = App::default();
-    app.apply(snapshot(vec![
-        row("/a/repo", State::Clean, "a", None),
-        row("/b/repo", State::Clean, "b", None),
-    ]));
+    app.apply(
+        snapshot(vec![
+            row("/a/repo", State::Clean, "a", None),
+            row("/b/repo", State::Clean, "b", None),
+        ]),
+        &opts,
+    );
     assert!(app.events.is_empty());
     app.select(Some(1));
-    app.apply(snapshot(vec![
-        row("/b/repo", State::Queued, "b", None),
-        row("/a/repo", State::Clean, "a", None),
-    ]));
+    app.apply(
+        snapshot(vec![
+            row("/b/repo", State::Queued, "b", None),
+            row("/a/repo", State::Clean, "a", None),
+        ]),
+        &opts,
+    );
     assert_eq!(
         app.selected.as_deref(),
         Some(std::path::Path::new("/b/repo"))
@@ -51,31 +63,77 @@ fn observation_tracks_stable_path_and_distinguishes_transition_from_failure() {
     assert_eq!(app.events.len(), 1);
     assert_eq!(app.events[0].kind, "QUEUED");
 
-    app.apply(snapshot(vec![row(
-        "/b/repo",
-        State::Retrying,
-        "c",
-        Some((95, false)),
-    )]));
-    assert!(app.events.iter().any(|e| e.kind == "COMMIT"));
+    app.apply(
+        snapshot(vec![row(
+            "/b/repo",
+            State::Retrying,
+            "c",
+            Some((95, false)),
+        )]),
+        &opts,
+    );
+    assert!(app.events.iter().any(|e| e.kind == "HEAD CHANGED"));
     assert!(app.events.iter().any(|e| e.kind == "PUSH FAILED"));
-    app.apply(snapshot(vec![row(
-        "/b/repo",
-        State::Clean,
-        "c",
-        Some((99, true)),
-    )]));
+    app.apply(
+        snapshot(vec![row("/b/repo", State::Clean, "c", Some((99, true)))]),
+        &opts,
+    );
     assert_eq!(app.events[0].kind, "RESOLVED");
-    assert_eq!(app.events[1].kind, "PUBLISHED");
+    assert_eq!(app.events[1].kind, "PUSH OK");
     let len = app.events.len();
     let mut unchanged = row("/b/repo", State::Clean, "c", Some((99, true)));
     unchanged.age = Some(14);
-    app.apply(snapshot(vec![unchanged]));
+    app.apply(snapshot(vec![unchanged]), &opts);
     assert_eq!(
         app.events.len(),
         len,
         "age updates must not manufacture events"
     );
+}
+
+#[test]
+fn missing_push_record_and_expired_concern_do_not_invent_events() {
+    let opts = Options {
+        only_concern: true,
+        ..Default::default()
+    };
+    let mut app = App::default();
+    let mut before = row("/repo", State::Clean, "a", Some((95, false)));
+    before.concern = Some("previous review".into());
+    app.apply(snapshot(vec![before]), &opts);
+    assert_eq!(app.shown.len(), 1);
+    app.apply(snapshot(vec![row("/repo", State::Clean, "a", None)]), &opts);
+    assert!(app.shown.is_empty());
+    app.apply(
+        snapshot(vec![row("/repo", State::Clean, "a", Some((95, false)))]),
+        &opts,
+    );
+    assert!(app.events.is_empty());
+    let mut pending = row("/repo", State::Pending, "a", None);
+    pending.concern = Some("review".into());
+    app.apply(snapshot(vec![pending]), &opts);
+    app.apply(
+        snapshot(vec![row("/repo", State::Clean, "a", Some((99, true)))]),
+        &opts,
+    );
+    assert!(app.shown.is_empty());
+    assert_eq!(app.events[0].kind, "RESOLVED");
+    assert_eq!(app.events[1].kind, "PUSH OK");
+}
+
+#[test]
+fn activity_expires_even_if_no_new_sample_arrives() {
+    let mut snap = snapshot(vec![row("/repo", State::Queued, "a", None)]);
+    snap.scheduler_at = Some(100);
+    assert_eq!(
+        snap.rows[0].activity_at(snap.scheduler_current(130)).0,
+        State::Queued
+    );
+    assert_eq!(
+        snap.rows[0].activity_at(snap.scheduler_current(131)),
+        (State::Unknown, "no fresh scheduler evidence", None)
+    );
+    assert!(!snap.scheduler_current(99));
 }
 
 #[test]
@@ -85,12 +143,10 @@ fn monitor_handles_narrow_loading_and_expanded_detail_layouts() {
             Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         let mut app = App::default();
         terminal.draw(|f| draw(f, &mut app, false)).unwrap();
-        app.apply(snapshot(vec![row(
-            "/long/path/長い名前",
-            State::Queued,
-            "a",
-            None,
-        )]));
+        app.apply(
+            snapshot(vec![row("/long/path/長い名前", State::Queued, "a", None)]),
+            &Options::default(),
+        );
         for panel in [Panel::Monitor, Panel::Detail, Panel::Help] {
             app.panel = panel;
             terminal.draw(|f| draw(f, &mut app, true)).unwrap();

@@ -193,13 +193,38 @@ impl App {
             }
         }
         self.view = next;
-        self.shown = self.view.rows.iter().enumerate().filter_map(|(i, row)| {
-            let show = if opts.only_concern { row.concern.is_some() } else if opts.only_warn { row.concern.is_none() && row.warning.is_some() } else { true };
-            show.then_some(i)
-        }).collect();
-        let index = self.selected.as_ref().and_then(|p| self.shown.iter().position(|&i| &self.view.rows[i].path == p)).or_else(|| {
-            (!self.shown.is_empty()).then_some(self.list.selected().unwrap_or(0).min(self.shown.len().saturating_sub(1)))
-        });
+        self.shown = self
+            .view
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                let show = if opts.only_concern {
+                    row.concern.is_some()
+                } else if opts.only_warn {
+                    row.concern.is_none() && row.warning.is_some()
+                } else {
+                    true
+                };
+                show.then_some(i)
+            })
+            .collect();
+        let index = self
+            .selected
+            .as_ref()
+            .and_then(|p| {
+                self.shown
+                    .iter()
+                    .position(|&i| &self.view.rows[i].path == p)
+            })
+            .or_else(|| {
+                (!self.shown.is_empty()).then_some(
+                    self.list
+                        .selected()
+                        .unwrap_or(0)
+                        .min(self.shown.len().saturating_sub(1)),
+                )
+            });
         self.select(index);
         self.last_error = None;
     }
@@ -542,7 +567,11 @@ fn counts(row: &Row) -> String {
 }
 fn draw_list(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool) {
     let current = app.view.scheduler_current(crate::policy::timestamp_secs());
-    let items: Vec<ListItem> = app.shown.iter().map(|&i| &app.view.rows[i]).map(|row| {
+    let items: Vec<ListItem> = app
+        .shown
+        .iter()
+        .map(|&i| &app.view.rows[i])
+        .map(|row| {
             let (state, _, phase_age) = row.activity_at(current);
             let label = if full_path {
                 row.path.to_string_lossy()
