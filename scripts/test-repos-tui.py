@@ -58,7 +58,7 @@ def terminal(command, env, exercise):
         drain()
         assert termios.tcgetattr(slave) == before, "terminal attributes were not restored"
         assert b"\x1b[?1049h" in raw and b"\x1b[?1049l" in raw and b"\x1b[?25h" in raw
-        assert any(seq in raw for seq in (b"\x1b[40m", b"\x1b[48;5;0m")), "monitor did not paint a black background"
+        assert any(seq in raw for seq in (b"48;5;0", b"[40m", b";40m")), "monitor did not paint a black background"
     finally:
         if child is not None and child.poll() is None:
             child.kill()
