@@ -1,0 +1,240 @@
+//! Monitor observations. No one-shot report, cache writes, filter execution,
+//! network probes, or daemon control commands belong on this path.
+use super::Options;
+use crate::daemon::{self, push_history::Observation, scheduler_evidence::{self, Phase, RepoEvidence}};
+use anyhow::{ensure, Context, Result};
+use futures::StreamExt;
+use std::{path::{Path, PathBuf}, process::Output};
+
+#[derive(Default)]
+pub(super) struct Snapshot {
+    pub rows: Vec<Row>,
+    pub fleet: Fleet,
+    pub sampled: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Fleet {
+    pub mode: String,
+    pub memory: Option<bool>,
+    pub spool: Option<(usize, u64)>,
+    pub publishers: Option<(usize, usize)>,
+    pub stuck: usize,
+    pub inspected: usize,
+    pub incomplete: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum State {
+    Clean, Pending, Queued, Working, Publishing, Retrying, Blocked, Paused, Unknown,
+}
+
+impl State {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clean => "CLEAN", Self::Pending => "PENDING", Self::Queued => "QUEUED",
+            Self::Working => "WORKING", Self::Publishing => "PUBLISHING", Self::Retrying => "BACKOFF",
+            Self::Blocked => "BLOCKED", Self::Paused => "PAUSED", Self::Unknown => "UNKNOWN",
+        }
+    }
+}
+
+pub(super) struct Row {
+    pub path: PathBuf,
+    pub git: Option<GitObservation>,
+    pub state: State,
+    pub phase: &'static str,
+    pub age: Option<u64>,
+    pub push: Option<Observation>,
+    pub concern: Option<String>,
+    pub warning: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct GitObservation {
+    pub branch: String,
+    pub upstream: Option<String>,
+    pub delta: Option<(usize, usize)>,
+    pub modified: usize,
+    pub staged: usize,
+    pub untracked: usize,
+    pub tip: Option<String>,
+    pub committed_at: u64,
+    pub subject: String,
+}
+
+pub(super) fn name(path: &Path) -> &str {
+    path.file_name().and_then(|n| n.to_str()).unwrap_or("(worktree)")
+}
+
+async fn git(repo: &Path, args: &[&str]) -> Result<Output> {
+    let mut cmd = crate::policy::tokio_git_command();
+    cmd.current_dir(repo)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["--no-optional-locks", "--no-replace-objects", "-c", "core.fsmonitor=false"])
+        .args(args);
+    crate::git::run_command_captured_output(cmd.into_tokio(), 8, "monitor git probe", None).await
+}
+
+async fn count_paths(repo: &Path, args: &[&str]) -> Result<usize> {
+    let output = git(repo, args).await?;
+    ensure!(output.status.success(), "{} failed ({})", args[0], output.status);
+    ensure!(output.stdout.is_empty() || output.stdout.ends_with(&[0]), "incomplete path observation");
+    Ok(output.stdout.iter().filter(|&&b| b == 0).count())
+}
+
+async fn inspect(repo: &Path) -> Result<GitObservation> {
+    // diff-files without patches/rename detection relies on the index stat
+    // cache. It deliberately does not refresh the index or run clean filters.
+    // This may overcount stat-only churn, so the UI labels it accordingly.
+    let modified = count_paths(repo, &["diff-files", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "-z", "--"]).await?;
+    let staged = count_paths(repo, &["diff", "--cached", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "-z", "--"]).await?;
+    let untracked = count_paths(repo, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
+    let branch = git(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
+    ensure!(branch.status.success() || branch.status.code() == Some(1), "cannot inspect branch");
+    let mut observed = GitObservation {
+        branch: if branch.status.success() { String::from_utf8_lossy(&branch.stdout).trim_end().to_owned() } else { "(detached)".into() },
+        modified, staged, untracked, ..Default::default()
+    };
+    let tip = git(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
+    if tip.status.code() == Some(1) && branch.status.success() {
+        return Ok(observed);
+    }
+    ensure!(tip.status.success(), "cannot inspect HEAD");
+    let tip = std::str::from_utf8(&tip.stdout)?.trim_end();
+    ensure!(crate::git::is_valid_object_id(tip), "invalid HEAD identity");
+    let commit = git(repo, &["log", "-1", "--no-show-signature", "--format=%ct%x00%s", tip, "--"]).await?;
+    ensure!(commit.status.success(), "cannot read HEAD commit");
+    let text = String::from_utf8_lossy(&commit.stdout);
+    let (stamp, subject) = text.split_once('\0').context("malformed commit observation")?;
+    observed.committed_at = stamp.parse()?;
+    observed.subject = subject.trim_end().to_owned();
+    observed.tip = Some(tip.to_owned());
+    let upstream = git(repo, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]).await?;
+    if upstream.status.success() {
+        let out = git(repo, &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]).await?;
+        ensure!(out.status.success(), "cannot compare HEAD and upstream");
+        let text = std::str::from_utf8(&out.stdout)?;
+        let mut counts = text.split_whitespace();
+        let ahead = counts.next().context("missing ahead count")?.parse()?;
+        let behind = counts.next().context("missing behind count")?.parse()?;
+        observed.delta = Some((ahead, behind));
+        observed.upstream = Some(String::from_utf8_lossy(&upstream.stdout).trim_end().to_owned());
+    }
+    // Do not pair the old commit with a new branch delta if the daemon just
+    // advanced the ref during the sample.
+    let after = git(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
+    ensure!(after.status.success() && after.stdout == format!("{tip}\n").as_bytes(), "HEAD moved during inspection");
+    Ok(observed)
+}
+
+fn activity(git: Option<&GitObservation>, evidence: Option<&RepoEvidence>, mode: &str, blocked: bool) -> (State, &'static str, Option<u64>) {
+    use State::*;
+    if blocked { return (Blocked, "operator review", None); }
+    if let Some(ev) = evidence {
+        if ev.publication_phase == Some(Phase::Pushing) { return (Publishing, "publishing", ev.publication_secs); }
+        match ev.phase {
+            Some(Phase::Committing) => return (Working, "committing", ev.execution_secs),
+            Some(Phase::Working) => return (Working, "working", ev.execution_secs),
+            Some(Phase::Inspecting) => return (Working, "inspecting", ev.execution_secs),
+            Some(Phase::Cancelling) => return (Working, "cancelling", ev.execution_secs),
+            _ => {}
+        }
+        if let Some(age) = ev.pressure_wait_secs { return (Queued, "waiting for memory", Some(age)); }
+        if ev.publication_phase == Some(Phase::Queued) { return (Queued, "publication admission", ev.publication_secs); }
+        match ev.phase {
+            Some(Phase::Queued) => return (Queued, "dispatch admission", ev.admitted_secs.or(ev.dirty_secs)),
+            Some(Phase::Retrying) => return (Retrying, "retry backoff", None),
+            Some(Phase::Blocked) => return (Blocked, "scheduler blocked", None),
+            _ => {}
+        }
+    }
+    let Some(g) = git else { return (Unknown, "inspection incomplete", None) };
+    if g.modified + g.staged + g.untracked == 0 && g.delta == Some((0, 0)) {
+        return (Clean, "up to date", None);
+    }
+    if mode == "paused" { return (Paused, "daemon paused", None); }
+    if mode != "running" { return (Unknown, "no fresh running evidence", None); }
+    if g.tip.is_none() { return (Pending, "awaiting first commit", None); }
+    if g.delta.is_none() { return (Pending, "no upstream comparison", None); }
+    (Pending, "awaiting observation", None)
+}
+
+pub(super) async fn collect(opts: &Options, measure_spools: bool) -> Result<Snapshot> {
+    let policy = crate::policy::SyncPolicy::load(&opts.policy)?;
+    let roots = policy.watch_root_paths();
+    let excludes = crate::exclude::excluded_dir_names_set(&policy);
+    let mut repos = tokio::task::spawn_blocking(move || crate::git::discover_git_repos(&roots, &excludes, &policy.exclude_repos, Some(&policy.system_repo))).await?;
+    let total = repos.len();
+    let policy = crate::policy::SyncPolicy::load(&opts.policy)?;
+    let spool_floor = policy.epoch_spool_max_age_secs;
+    let spools = async {
+        if !measure_spools { return None; }
+        let mut stream = futures::stream::iter(repos.iter().map(|p| crate::git::sweep_epoch_spools(p, spool_floor, false))).buffer_unordered(2);
+        let mut sum = (0usize, 0u64);
+        while let Some((dirs, bytes)) = stream.next().await {
+            sum.0 = sum.0.saturating_add(dirs);
+            sum.1 = sum.1.saturating_add(bytes);
+        }
+        Some(sum)
+    };
+    let rows = async {
+        let selected: Vec<_> = repos.iter().filter(|p| opts.repo.as_deref().is_none_or(|want| name(p) == want)).filter(|p| opts.filter.as_ref().is_none_or(|s| p.to_string_lossy().to_lowercase().contains(s))).collect();
+        if let Some(repo) = &opts.repo {
+            ensure!(!selected.is_empty(), "no watched repository matches {repo}");
+            ensure!(selected.len() == 1, "ambiguous repository {repo}: {}", selected.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
+        }
+        Ok::<_, anyhow::Error>(futures::stream::iter(selected.into_iter().map(|path| async move {
+            (path.clone(), inspect(path).await)
+        })).buffer_unordered(4).collect::<Vec<_>>().await)
+    };
+    let (rows, spool) = tokio::join!(rows, spools);
+    repos.clear();
+    let now = crate::policy::timestamp_secs();
+    let scheduler = scheduler_evidence::load().filter(|s| s.is_fresh(now));
+    let mode = if crate::policy::freeze_state_readonly(&opts.policy).is_some() {
+        "paused".to_owned()
+    } else {
+        scheduler.as_ref().map(|s| s.mode.clone()).unwrap_or_else(|| "unobserved".into())
+    };
+    let stuck = daemon::load_stuck_push_repos();
+    let mut fleet = Fleet { mode, spool, stuck: stuck.len(), inspected: total, ..Default::default() };
+    if let Some(s) = &scheduler {
+        fleet.memory = s.memory_admission_held;
+        let count = |phase| s.repos.values().filter(|r| r.publication_phase == Some(phase)).count();
+        fleet.publishers = Some((count(Phase::Pushing), count(Phase::Queued)));
+    }
+    let mut result = Vec::new();
+    for (path, observation) in rows? {
+        let (git, warning) = match observation {
+            Ok(g) => (Some(g), None),
+            Err(error) => { fleet.incomplete += 1; (None, Some(error.to_string())) }
+        };
+        let push = daemon::push_history::load(&path);
+        let failure = stuck.get(&path).filter(|failure| daemon::current_publication_failure(failure, git.as_ref().and_then(|g| g.tip.as_deref()))
+            && !push.as_ref().is_some_and(|p| p.succeeded && p.attempted_at >= failure.last_error_at));
+        let first = git.as_ref().filter(|g| g.tip.is_none()).and_then(|g| crate::bucket_guard::first_commit::pending(&path, &g.branch, now));
+        let blocker = first.map(|f| f.hint());
+        let concern = blocker.clone()
+            .or_else(|| failure.map(|f| format!("Current-tip publication failure: {}", f.last_error)))
+            .or_else(|| git.as_ref().and_then(|g| g.delta).filter(|&(a,b)| a > 0 && b > 0).map(|_| "Local and upstream histories diverged".into()))
+            .or_else(|| crate::bucket_guard::pending_demotion(&path).ok().flatten().map(|d| d.summary()));
+        let ev = scheduler.as_ref().and_then(|s| s.repos.get(&path));
+        let (state, phase, age) = activity(git.as_ref(), ev, &fleet.mode, blocker.is_some());
+        if (opts.only_concern && concern.is_none()) || (opts.only_warn && (concern.is_some() || warning.is_none())) { continue; }
+        result.push(Row { path, git, state, phase, age, push, concern, warning });
+    }
+    result.sort_by(|a,b| {
+        let order = match opts.sort.as_str() {
+            "name" => name(&a.path).cmp(name(&b.path)),
+            "ahead" => b.git.as_ref().and_then(|g| g.delta).map(|p| p.0).cmp(&a.git.as_ref().and_then(|g| g.delta).map(|p| p.0)),
+            "behind" => b.git.as_ref().and_then(|g| g.delta).map(|p| p.1).cmp(&a.git.as_ref().and_then(|g| g.delta).map(|p| p.1)),
+            "modified" => b.git.as_ref().map(|g| g.modified).cmp(&a.git.as_ref().map(|g| g.modified)),
+            _ => b.git.as_ref().map(|g| g.committed_at).cmp(&a.git.as_ref().map(|g| g.committed_at)),
+        };
+        order.then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(Snapshot { rows: result, fleet, sampled: now })
+}
