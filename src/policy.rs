@@ -2248,9 +2248,7 @@ pub(crate) fn freeze_state(policy_path: &Path) -> Option<FreezeState> {
 /// Read the freeze marker without expiring or deleting it. Read-only report
 /// consumers such as the live TUI must not mutate operator pause state.
 pub(crate) fn freeze_state_readonly(policy_path: &Path) -> Option<FreezeState> {
-    // Read-only consumers must not delete the marker, but they must also not
-    // present an expired pause as current daemon state.
-    freeze_state_impl(policy_path, false).filter(|state| state.age_secs <= FREEZE_MARKER_TTL_SECS)
+    freeze_state_impl(policy_path, false)
 }
 
 fn freeze_state_impl(policy_path: &Path, expire_stale: bool) -> Option<FreezeState> {
@@ -2269,14 +2267,16 @@ fn freeze_state_impl(policy_path: &Path, expire_stale: bool) -> Option<FreezeSta
             if let Ok(meta) = std::fs::metadata(&marker) {
                 if let Ok(modified) = meta.modified() {
                     if let Ok(age) = modified.elapsed() {
-                        if expire_stale && age.as_secs() > FREEZE_MARKER_TTL_SECS {
-                            eprintln!(
-                                "⚠️ freeze marker at {} is stale ({:.0}h old, TTL {}s); auto-clearing to prevent indefinite pause",
-                                marker.display(),
-                                age.as_secs() as f64 / 3600.0,
-                                FREEZE_MARKER_TTL_SECS
-                            );
-                            let _ = std::fs::remove_file(&marker);
+                        if age.as_secs() > FREEZE_MARKER_TTL_SECS {
+                            if expire_stale {
+                                eprintln!(
+                                    "⚠️ freeze marker at {} is stale ({:.0}h old, TTL {}s); auto-clearing to prevent indefinite pause",
+                                    marker.display(),
+                                    age.as_secs() as f64 / 3600.0,
+                                    FREEZE_MARKER_TTL_SECS
+                                );
+                                let _ = std::fs::remove_file(&marker);
+                            }
                             continue;
                         }
                         age_secs = age.as_secs();
@@ -2286,7 +2286,7 @@ fn freeze_state_impl(policy_path: &Path, expire_stale: bool) -> Option<FreezeSta
             return Some(FreezeState {
                 reason: format!("marker {}", marker.display()),
                 age_secs,
-                provenance: read_freeze_provenance(&marker),
+                provenance: expire_stale.then(|| read_freeze_provenance(&marker)).flatten(),
             });
         }
     }
