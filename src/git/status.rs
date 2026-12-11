@@ -595,9 +595,7 @@ pub(crate) fn is_stable_empty_repo(repo: &Path) -> bool {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
             let file_name = file_name.to_string_lossy();
-            if file_name.ends_with(".lock")
-                && file_name != super::write_fence::FILE_NAME
-            {
+            if file_name.ends_with(".lock") && file_name != super::write_fence::FILE_NAME {
                 return false;
             }
         }
@@ -963,9 +961,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         init_repo(&repo);
-        let fence = repo
-            .join(".git")
-            .join(super::write_fence::FILE_NAME);
+        let fence = repo.join(".git").join(crate::git::write_fence::FILE_NAME);
         std::fs::write(&fence, b"").unwrap();
         #[cfg(unix)]
         {
@@ -986,9 +982,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         init_repo(&repo);
-        let fence = repo
-            .join(".git")
-            .join(super::write_fence::FILE_NAME);
+        use std::os::unix::fs::PermissionsExt;
+        let fence = repo.join(".git").join(crate::git::write_fence::FILE_NAME);
         std::fs::write(&fence, b"").unwrap();
         std::fs::set_permissions(&fence, std::fs::Permissions::from_mode(0o600)).unwrap();
         let held = std::fs::OpenOptions::new()
