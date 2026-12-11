@@ -4394,7 +4394,6 @@ pub(crate) async fn run_repos_report(
     summary_by_severity: bool,
     deep: bool,
     repo_detail: Option<&str>,
-    observe_only: bool,
 ) -> Result<()> {
     // `--legend` prints the column legend and exits. The default report stays
     // uncluttered; the legend is available on demand when a column is unclear.
@@ -4434,11 +4433,7 @@ pub(crate) async fn run_repos_report(
     // v0.113.87: resolve the freeze ONCE and stamp it on every row, so
     // the affected rows carry the reason themselves. `freeze_state`
     // keeps `freeze_reason`'s stale-marker auto-clear side effect.
-    let freeze_state = if observe_only {
-        crate::policy::freeze_state_readonly(policy_path)
-    } else {
-        crate::policy::freeze_state(policy_path)
-    };
+    let freeze_state = crate::policy::freeze_state(policy_path);
     let frozen_secs = freeze_state.as_ref().map(|s| s.age_secs);
     let _rows: Vec<RepoReportRow> = Vec::new();
     // Read the incident ledger once and build a per-repo map of "did the
@@ -5370,9 +5365,7 @@ pub(crate) async fn run_repos_report(
     for (k, v) in cache_record.lock().unwrap().drain() {
         size_cache.insert(k, v);
     }
-    if !observe_only {
-        save_repo_size_cache(&cache_path, &size_cache);
-    }
+    save_repo_size_cache(&cache_path, &size_cache);
     let inspection_failures = init_status_failures.into_inner().unwrap();
     let init_or_status_failures = inspection_failures.len();
     if repo_detail.is_some() && !inspection_failures.is_empty() {

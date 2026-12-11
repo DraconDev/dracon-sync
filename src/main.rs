@@ -246,7 +246,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// One-off report across discovered repositories.
+    /// Open the live repository monitor (use --table or --json without a terminal).
     Repos {
         /// ADDED 2026-07-22 (v0.112.38): show the detailed per-repo
         /// block view for ONE repo (by basename). This is the
@@ -301,12 +301,9 @@ enum Command {
         /// results; use this flag when a full refresh is specifically needed.
         #[arg(long)]
         deep: bool,
-        /// Use the legacy noninteractive table instead of the live TUI.
-        #[arg(long)]
+        /// Print a one-shot table instead of opening the monitor.
+        #[arg(long, conflicts_with = "json")]
         table: bool,
-        /// Internal observe-only report mode used by the read-only TUI.
-        #[arg(long, hide = true)]
-        observe_only: bool,
     },
     /// Check daemon health (policy valid, daemon responsive, repos healthy).
     Health {
@@ -1337,7 +1334,6 @@ async fn run_cli(cli: Cli) -> Result<()> {
             summary_by_severity,
             deep,
             table,
-            observe_only,
         } => {
             let filter = if only_concern {
                 RepoFilter::Concern
@@ -1355,10 +1351,10 @@ async fn run_cli(cli: Cli) -> Result<()> {
                 || deep;
             if !legacy_render {
                 repos_tui::run(repos_tui::Options {
-                    policy: policy_path.clone(),
-                    repo: repo_name.clone(),
-                    filter: filter_name.clone(),
-                    sort: sort.clone(),
+                    policy: policy_path,
+                    repo: repo_name,
+                    filter: filter_name.map(|name| name.to_lowercase()),
+                    sort,
                     only_concern,
                     only_warn,
                     full_path,
@@ -1378,7 +1374,6 @@ async fn run_cli(cli: Cli) -> Result<()> {
                     summary_by_severity,
                     deep,
                     repo_name.as_deref(),
-                    observe_only,
                 )
                 .await?;
             }
