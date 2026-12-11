@@ -39,7 +39,6 @@ pub(crate) struct Options {
 
 const POLL: Duration = Duration::from_millis(120);
 const REFRESH: Duration = Duration::from_secs(4);
-const SPOOL_REFRESH: Duration = Duration::from_secs(60);
 
 struct Screen;
 impl Screen {
@@ -73,7 +72,6 @@ struct App {
     last_error: Option<String>,
     refreshing: bool,
     refresh_requested: bool,
-    spool_sample: Option<Instant>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -116,9 +114,7 @@ mod safety_tests {
 
 impl App {
     fn apply(&mut self, mut next: Snapshot) {
-        if next.fleet.spool.is_some() {
-            self.spool_sample = Some(Instant::now());
-        } else {
+        if next.fleet.spool.is_none() {
             next.fleet.spool = self.view.fleet.spool;
         }
         let old = self
@@ -305,20 +301,17 @@ async fn event_loop(
         if observation.is_none() && (app.refresh_requested || Instant::now() >= next) {
             app.refresh_requested = false;
             app.refreshing = true;
-            let spools = app
-                .spool_sample
-                .is_none_or(|when| when.elapsed() >= SPOOL_REFRESH);
             // The observer owns its blocking filesystem work on a detached,
-            // single-purpose thread. Keeping this receiver until completion
+            // single-purpose thread. Keeping this job until completion
             // prevents refresh storms from creating overlapping walks, while
             // the terminal loop remains available for input and quit.
-            observation = Some(model::spawn(opts.clone(), spools)?);
+            observation = Some(model::Job::start(model::collect(opts.clone()))?);
         }
         terminal.draw(|frame| draw(frame, &mut app, opts.full_path))?;
         tokio::select! {
             result = async {
                 match observation.as_mut() {
-                    Some(task) => task.await,
+                    Some(task) => task.result.await,
                     None => std::future::pending().await,
                 }
             } => {

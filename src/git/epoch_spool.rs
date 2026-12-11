@@ -252,7 +252,11 @@ fn is_spool_name(name: &str) -> bool {
 /// The monitor needs an error instead of a misleading zero or partial total.
 /// Unlike reclamation, this only reads directory entries and file metadata.
 pub(crate) fn monitor_spool_inventory(gitdir: &Path, max_age_secs: u64) -> Result<(usize, u64)> {
-    let floor = std::time::Duration::from_secs(if max_age_secs == 0 { 3600 } else { max_age_secs });
+    let floor = std::time::Duration::from_secs(if max_age_secs == 0 {
+        3600
+    } else {
+        max_age_secs
+    });
     let mut total = (0usize, 0u64);
     for entry in std::fs::read_dir(gitdir)? {
         let entry = entry?;

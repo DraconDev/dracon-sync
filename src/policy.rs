@@ -2286,7 +2286,9 @@ fn freeze_state_impl(policy_path: &Path, expire_stale: bool) -> Option<FreezeSta
             return Some(FreezeState {
                 reason: format!("marker {}", marker.display()),
                 age_secs,
-                provenance: expire_stale.then(|| read_freeze_provenance(&marker)).flatten(),
+                provenance: expire_stale
+                    .then(|| read_freeze_provenance(&marker))
+                    .flatten(),
             });
         }
     }

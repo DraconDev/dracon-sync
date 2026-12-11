@@ -28,6 +28,7 @@ pub(super) struct Snapshot {
 #[derive(Default)]
 pub(super) struct Fleet {
     pub mode: String,
+    pub spool: Option<(usize, u64)>,
     pub memory: Option<bool>,
     pub publishers: Option<(usize, usize)>,
     pub stuck: usize,
@@ -145,12 +146,27 @@ async fn count_paths(repo: &Path, index: &Path, args: &[&str]) -> Result<usize> 
 }
 
 async fn checkout_index(repo: &Path) -> Result<PathBuf> {
-    let output = git(repo, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "index"]).await?;
+    let output = git(
+        repo,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-path",
+            "index",
+        ],
+    )
+    .await?;
     ensure!(output.status.success(), "cannot resolve checkout root");
     let mut paths = std::str::from_utf8(&output.stdout)?.lines();
     let root = paths.next().context("missing checkout root")?;
     let index = Path::new(paths.next().context("missing index path")?);
-    ensure!(paths.next().is_none() && index.is_absolute() && Path::new(root).canonicalize()? == repo.canonicalize()?, "Git resolved a different checkout");
+    ensure!(
+        paths.next().is_none()
+            && index.is_absolute()
+            && Path::new(root).canonicalize()? == repo.canonicalize()?,
+        "Git resolved a different checkout"
+    );
     Ok(index.to_owned())
 }
 
@@ -160,7 +176,9 @@ async fn checkout_index(repo: &Path) -> Result<PathBuf> {
 // visiting shared indexes. Never point an index-reading command at live state.
 fn capture_index(path: &Path) -> Result<tempfile::TempDir> {
     const LIMIT: u64 = 32 * 1024 * 1024;
-    let scratch = tempfile::Builder::new().prefix("dracon-repos-index-").tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let scratch = tempfile::Builder::new()
+        .prefix("dracon-repos-index-")
+        .tempdir_in(std::env::temp_dir().canonicalize()?)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -174,7 +192,10 @@ fn capture_index(path: &Path) -> Result<tempfile::TempDir> {
         Err(error) => return Err(error.into()),
     };
     let metadata = file.metadata()?;
-    ensure!(metadata.is_file() && metadata.len() <= LIMIT, "index is not a bounded regular file");
+    ensure!(
+        metadata.is_file() && metadata.len() <= LIMIT,
+        "index is not a bounded regular file"
+    );
     let mut data = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut data)?;
     ensure!(data.len() as u64 <= LIMIT, "index exceeds monitor budget");
@@ -222,7 +243,12 @@ async fn inspect(repo: &Path) -> Result<GitObservation> {
         ],
     )
     .await?;
-    let untracked = count_paths(repo, &index, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
+    let untracked = count_paths(
+        repo,
+        &index,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )
+    .await?;
     let branch = git(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
     ensure!(
         branch.status.success() || branch.status.code() == Some(1),
@@ -334,13 +360,7 @@ fn activity(
             return (Queued, "publication admission", ev.publication_secs);
         }
         match ev.phase {
-            Some(Phase::Queued) => {
-                return (
-                    Queued,
-                    "dispatch admission",
-                    ev.admitted_secs,
-                )
-            }
+            Some(Phase::Queued) => return (Queued, "dispatch admission", ev.admitted_secs),
             Some(Phase::Retrying) => return (Retrying, "retry backoff", None),
             Some(Phase::Blocked) => return (Blocked, "scheduler blocked", None),
             _ => {}
@@ -382,7 +402,10 @@ impl<T: Send + 'static> Job<T> {
         thread::Builder::new()
             .name("dracon-sync-repos-observer".into())
             .spawn(move || {
-                let result = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                let result = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
                     Ok(runtime) => runtime.block_on(async {
                         tokio::select! { biased;
                             _ = &mut cancelled => None,
@@ -396,7 +419,10 @@ impl<T: Send + 'static> Job<T> {
                 }
             })
             .context("start repository observer")?;
-        Ok(Self { cancel: Some(cancel), result })
+        Ok(Self {
+            cancel: Some(cancel),
+            result,
+        })
     }
 
     pub async fn stop(&mut self) {
@@ -412,28 +438,33 @@ fn discover(opts: &Options) -> Result<(Vec<PathBuf>, u64)> {
     let roots = policy.watch_root_paths();
     let excludes = crate::exclude::excluded_dir_names_set(&policy);
     let spool_floor = policy.epoch_spool_max_age_secs;
-    let repos = crate::git::discover_git_repos(&roots, &excludes, &policy.exclude_repos, Some(&policy.system_repo));
+    let repos = crate::git::discover_git_repos(
+        &roots,
+        &excludes,
+        &policy.exclude_repos,
+        Some(&policy.system_repo),
+    );
     Ok((repos, spool_floor))
 }
 
-pub(super) async fn inventory(opts: Options) -> Result<(usize, u64)> {
-    let (repos, floor) = discover(&opts)?;
+fn inventory_sync(repos: &[PathBuf], floor: u64) -> Result<(usize, u64)> {
     let mut total = (0usize, 0u64);
     let mut seen = std::collections::HashSet::new();
     for repo in repos {
-        let gitdir = crate::git::path_gitdir(&repo).context("cannot resolve spool directory")?;
+        let Some(gitdir) = crate::git::path_gitdir(repo) else {
+            continue;
+        };
         if seen.insert(gitdir.clone()) {
             let (dirs, bytes) = crate::git::monitor_spool_inventory(&gitdir, floor)?;
             total.0 = total.0.saturating_add(dirs);
             total.1 = total.1.saturating_add(bytes);
         }
-        tokio::task::yield_now().await;
     }
     Ok(total)
 }
 
 pub(super) async fn collect(opts: Options) -> Result<Snapshot> {
-    let (repos, _) = discover(&opts)?;
+    let (repos, spool_floor) = discover(&opts)?;
     let total = repos.len();
     let rows = async {
         let selected: Vec<_> = repos
@@ -458,28 +489,33 @@ pub(super) async fn collect(opts: Options) -> Result<Snapshot> {
             );
         }
         Ok::<_, anyhow::Error>(
-            futures::stream::iter(
-                selected
-                    .into_iter()
-                    .map(|path| async move {
-                        let result = tokio::time::timeout(std::time::Duration::from_secs(12), inspect(path))
-                            .await.unwrap_or_else(|_| Err(anyhow::anyhow!("repository observation timed out")));
-                        (path.clone(), result)
-                    }),
-            )
+            futures::stream::iter(selected.into_iter().map(|path| async move {
+                let result =
+                    tokio::time::timeout(std::time::Duration::from_secs(12), inspect(path))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(anyhow::anyhow!("repository observation timed out"))
+                        });
+                (path.clone(), result)
+            }))
             .buffer_unordered(4)
             .collect::<Vec<_>>()
             .await,
         )
     };
     let rows = rows.await?;
+    let spool = inventory_sync(&repos, spool_floor).ok();
     let pause_requested = crate::policy::freeze_state_readonly(&opts.policy).is_some();
     let now = crate::policy::timestamp_secs();
     let scheduler = scheduler_evidence::load().filter(|s| s.is_fresh(now));
-    let mode = scheduler.as_ref().map(|s| s.mode.clone()).unwrap_or_else(|| "unobserved".into());
+    let mode = scheduler
+        .as_ref()
+        .map(|s| s.mode.clone())
+        .unwrap_or_else(|| "unobserved".into());
     let stuck = daemon::load_stuck_push_repos();
     let mut fleet = Fleet {
         mode,
+        spool,
         stuck: stuck.len(),
         inspected: total,
         ..Default::default()
