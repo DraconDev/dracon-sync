@@ -567,9 +567,10 @@ pub(crate) fn is_repo_ready(repo: &Path) -> bool {
 /// 2. `.git/HEAD` contains `ref: refs/...` (symbolic ref — the state
 ///    `git init` leaves behind). A detached HEAD with no commits is
 ///    not a normal init state; skip.
-/// 3. No `*.lock` files directly in `.git/` — catches `index.lock`
+/// 3. No Git `*.lock` files directly in `.git/` — catches `index.lock`
 ///    (checkout in progress), `HEAD.lock`, `packed-refs.lock`,
-///    `shallow.lock`, `FETCH_HEAD.lock` (fetch writing refs).
+///    `shallow.lock`, `FETCH_HEAD.lock` (fetch writing refs). For the
+///    persistent canonical-writer fence, check kernel ownership instead.
 /// 4. No `objects/pack/tmp_pack_*` — catches an in-progress clone/fetch
 ///    download (the pack is written to a tmp file, then renamed).
 ///
@@ -602,9 +603,8 @@ pub(crate) fn is_stable_empty_repo(repo: &Path) -> bool {
     }
     // Warden's canonical-writer fence is a persistent, kernel-locked file;
     // its existence is normal and must not make a fresh repo look like a
-    // clone/checkout in progress. An actively held fence still blocks the
-    // bootstrap, preserving the writer-vs-daemon exclusion boundary.
-    if !super::write_fence::is_clear(&dot_git.join(super::write_fence::FILE_NAME)) {
+    // clone/checkout in progress. Defer when a writer is observed holding it.
+    if !super::write_fence::is_clear(&dot_git) {
         return false;
     }
     let pack_dir = dot_git.join("objects").join("pack");
@@ -956,50 +956,39 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_is_stable_empty_repo_allows_persistent_canonical_writer_fence() {
+    #[tokio::test]
+    async fn test_is_stable_empty_repo_defers_only_while_writer_holds_fence() {
+        use crate::git::write_fence::{WriteFence, FILE_NAME};
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         init_repo(&repo);
-        let fence = repo.join(".git").join(crate::git::write_fence::FILE_NAME);
-        std::fs::write(&fence, b"").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fence, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        let held = WriteFence::acquire_until(
+            &repo,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !is_stable_empty_repo(&repo),
+            "an actively held canonical-writer fence must block bootstrap"
+        );
+        held.verify().unwrap();
+        drop(held);
+        assert!(repo.join(".git").join(FILE_NAME).is_file());
         assert!(
             is_stable_empty_repo(&repo),
             "an unheld persistent canonical-writer fence must not block bootstrap"
         );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn test_is_stable_empty_repo_blocks_held_canonical_writer_fence() {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
+    fn test_is_stable_empty_repo_refuses_symlink_at_fence_path() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         init_repo(&repo);
-        use std::os::unix::fs::PermissionsExt;
-        let fence = repo.join(".git").join(crate::git::write_fence::FILE_NAME);
-        std::fs::write(&fence, b"").unwrap();
-        std::fs::set_permissions(&fence, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let held = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_CLOEXEC)
-            .open(&fence)
-            .unwrap();
-        assert_eq!(
-            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
-        assert!(
-            !is_stable_empty_repo(&repo),
-            "an actively held canonical-writer fence must block bootstrap"
-        );
+        let path = repo.join(".git").join(crate::git::write_fence::FILE_NAME);
+        std::os::unix::fs::symlink(tmp.path().join("missing-fence"), path).unwrap();
+        assert!(!is_stable_empty_repo(&repo));
     }
 
     #[test]

@@ -17,44 +17,21 @@ pub(crate) struct WriteFence {
     file: File,
     path: PathBuf,
 }
-/// Return whether the persistent canonical-writer fence exists and is not
-/// currently held. The fence file is intentionally never deleted: its inode
-/// is part of the namespace-safety protocol, so callers must test the kernel
-/// lock rather than treating file existence as an in-flight Git operation.
-pub(crate) fn is_clear(path: &Path) -> bool {
-    let named = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
-        Err(_) => return false,
-    };
-    if !named.is_file()
-        || named.uid() != unsafe { libc::geteuid() }
-        || named.nlink() != 1
-        || named.mode() & 0o077 != 0
-    {
-        return false;
-    }
+/// Readiness probe only: the persistent fence can be absent or unlocked.
+/// Never create or unlink it, and use the same namespace checks as a writer.
+pub(crate) fn is_clear(gitdir: &Path) -> bool {
+    let path = gitdir.join(FILE_NAME);
     let file = match OpenOptions::new()
         .read(true)
         .write(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(&path)
     {
         Ok(file) => file,
-        Err(_) => return false,
+        Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
     };
-    let held = file.metadata().ok();
-    if held.as_ref().is_none_or(|metadata| {
-        !metadata.is_file()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.nlink() != 1
-            || metadata.mode() & 0o077 != 0
-            || metadata.dev() != named.dev()
-            || metadata.ino() != named.ino()
-    }) {
-        return false;
-    }
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    let fence = WriteFence { file, path };
+    fence.verify().is_ok() && fence.try_lock() && fence.verify().is_ok()
 }
 
 impl WriteFence {
@@ -98,7 +75,7 @@ impl WriteFence {
                 Instant::now() < deadline,
                 "canonical writer fence deadline expired"
             );
-            if unsafe { libc::flock(fence.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            if fence.try_lock() {
                 fence.verify()?;
                 return Ok(fence);
             }
@@ -115,6 +92,10 @@ impl WriteFence {
             .await;
         }
     }
+    fn try_lock(&self) -> bool {
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    }
+
     pub(crate) fn verify(&self) -> Result<()> {
         let held = self.file.metadata()?;
         let named = std::fs::symlink_metadata(&self.path)?;
