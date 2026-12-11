@@ -92,6 +92,13 @@ pub(super) fn name(path: &Path) -> &str {
 
 async fn git(repo: &Path, args: &[&str]) -> Result<Output> {
     let mut cmd = crate::policy::tokio_git_command();
+    // The monitor must observe the discovered checkout, not an ambient
+    // GIT_DIR/GIT_INDEX_FILE/alternate-object override inherited by the CLI.
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(name);
+        }
+    }
     cmd.current_dir(repo)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
