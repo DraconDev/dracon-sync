@@ -13380,6 +13380,7 @@ trusted_authors = ["test"]
             auto_push = false
             auto_pull = false
             standard_files_auto = false
+            auto_harden_with_warden = false
             build_artifact_cleanup = false
             max_stage_batch_files = 100
             stage_op_timeout_secs = 120
