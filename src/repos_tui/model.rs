@@ -25,6 +25,8 @@ pub(super) struct Snapshot {
     pub pause_requested: bool,
 }
 
+pub(super) const VIEW_FRESH_SECS: u64 = 30;
+
 impl Snapshot {
     pub fn scheduler_current(&self, now: u64) -> bool {
         self.scheduler_at.is_some_and(|at| now.checked_sub(at).is_some_and(|age| age <= scheduler_evidence::FRESH_SECS))
@@ -79,6 +81,16 @@ pub(super) struct Row {
     pub push: Option<Observation>,
     pub concern: Option<String>,
     pub warning: Option<String>,
+}
+
+impl Row {
+    pub fn activity_at(&self, scheduler_current: bool) -> (State, &'static str, Option<u64>) {
+        if !scheduler_current && matches!(self.state, State::Queued | State::Working | State::Publishing | State::Retrying | State::Paused | State::Pending | State::Blocked) && self.phase != "operator review" {
+            (State::Unknown, "no fresh scheduler evidence", None)
+        } else {
+            (self.state, self.phase, self.age)
+        }
+    }
 }
 
 #[derive(Default)]
