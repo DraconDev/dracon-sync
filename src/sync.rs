@@ -204,7 +204,9 @@ pub(crate) enum SyncOutcome {
 /// then mirror refs (`{github,gitlab,codeberg}/<branch>`,
 /// falling back to `/main` for pre-rename repos). When NO tracking
 /// ref exists anywhere, every commit is unpushed — return the local
-/// total (`count_all_head_commits`).
+/// total (`count_all_head_commits`). Remote aliases resolving to the same
+/// push destination are counted once, so a stale local alias cannot
+/// manufacture unpushed work.
 ///
 /// CHANGED 2026-10-22: the count is now the MAXIMUM across every
 /// existing tracking ref, not the FIRST one found. The caller scales
