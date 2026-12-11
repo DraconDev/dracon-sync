@@ -593,10 +593,21 @@ pub(crate) fn is_stable_empty_repo(repo: &Path) -> bool {
     }
     if let Ok(entries) = std::fs::read_dir(&dot_git) {
         for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().ends_with(".lock") {
+            let file_name = entry.file_name();
+            let file_name = file_name.to_string_lossy();
+            if file_name.ends_with(".lock")
+                && file_name != super::write_fence::FILE_NAME
+            {
                 return false;
             }
         }
+    }
+    // Warden's canonical-writer fence is a persistent, kernel-locked file;
+    // its existence is normal and must not make a fresh repo look like a
+    // clone/checkout in progress. An actively held fence still blocks the
+    // bootstrap, preserving the writer-vs-daemon exclusion boundary.
+    if !super::write_fence::is_clear(&dot_git.join(super::write_fence::FILE_NAME)) {
+        return false;
     }
     let pack_dir = dot_git.join("objects").join("pack");
     if let Ok(entries) = std::fs::read_dir(&pack_dir) {
@@ -944,6 +955,55 @@ mod tests {
         assert!(
             !is_stable_empty_repo(&repo),
             "index.lock (mid-checkout) must block the empty-repo bootstrap"
+        );
+    }
+
+    #[test]
+    fn test_is_stable_empty_repo_allows_persistent_canonical_writer_fence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let fence = repo
+            .join(".git")
+            .join(super::write_fence::FILE_NAME);
+        std::fs::write(&fence, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fence, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(
+            is_stable_empty_repo(&repo),
+            "an unheld persistent canonical-writer fence must not block bootstrap"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_is_stable_empty_repo_blocks_held_canonical_writer_fence() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let fence = repo
+            .join(".git")
+            .join(super::write_fence::FILE_NAME);
+        std::fs::write(&fence, b"").unwrap();
+        std::fs::set_permissions(&fence, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(&fence)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert!(
+            !is_stable_empty_repo(&repo),
+            "an actively held canonical-writer fence must block bootstrap"
         );
     }
 

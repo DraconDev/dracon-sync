@@ -10,13 +10,53 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::Instant;
 
-const FILE_NAME: &str = "dracon-canonical-writer-v1.lock";
+pub(crate) const FILE_NAME: &str = "dracon-canonical-writer-v1.lock";
 const INHERITED_FD: &str = "DRACON_CANONICAL_WRITER_FD_V1";
 
 pub(crate) struct WriteFence {
     file: File,
     path: PathBuf,
 }
+/// Return whether the persistent canonical-writer fence exists and is not
+/// currently held. The fence file is intentionally never deleted: its inode
+/// is part of the namespace-safety protocol, so callers must test the kernel
+/// lock rather than treating file existence as an in-flight Git operation.
+pub(crate) fn is_clear(path: &Path) -> bool {
+    let named = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    if !named.is_file()
+        || named.uid() != unsafe { libc::geteuid() }
+        || named.nlink() != 1
+        || named.mode() & 0o077 != 0
+    {
+        return false;
+    }
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let held = file.metadata().ok();
+    if held.as_ref().is_none_or(|metadata| {
+        !metadata.is_file()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.nlink() != 1
+            || metadata.mode() & 0o077 != 0
+            || metadata.dev() != named.dev()
+            || metadata.ino() != named.ino()
+    }) {
+        return false;
+    }
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
 impl WriteFence {
     /// Acquire before ANY canonical target lookup. No blocking thread survives
     /// cancellation: all waits are nonblocking flock plus cancellable sleep.
