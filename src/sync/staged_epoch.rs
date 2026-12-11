@@ -34,6 +34,7 @@ enum EpochConflict {
     LockReplaced,
     ReferenceChanged,
     IndexChanged,
+    DeletionPathReturned,
 }
 
 impl std::fmt::Display for EpochConflict {
@@ -45,6 +46,7 @@ impl std::fmt::Display for EpochConflict {
             Self::IndexChanged => {
                 "epoch index or parent changed; actual staged/worktree data retained"
             }
+            Self::DeletionPathReturned => "bulk deletion path no longer provably absent"
         })
     }
 }
@@ -225,6 +227,42 @@ impl Epoch {
         !self.snapshot.changed.is_empty()
     }
 
+    pub(super) fn deletion_only(&self) -> bool {
+        self.has_intent() && self.snapshot.changed.values().all(Option::is_none)
+    }
+
+    pub(super) fn is_gitlink(&self, path: &Path) -> bool {
+        self.snapshot.entries.get(path.as_os_str().as_encoded_bytes())
+            .is_some_and(|entry| entry.mode == 0o160000)
+    }
+
+    pub(super) fn can_bulk_delete(&self, entry: &dracon_git::types::DiffFile) -> bool {
+        entry.status == dracon_git::types::FileStatus::Deleted
+            && self.snapshot.entries.get(entry.path.as_os_str().as_encoded_bytes())
+                .is_some_and(|entry| matches!(entry.mode, 0o100644 | 0o100755 | 0o120000))
+    }
+
+    pub(super) async fn follows_bulk_deletion(&self, repo: &Path) -> Result<bool> {
+        let CapturedHead::Commit(oid) = &self.snapshot.head else {
+            return Ok(false);
+        };
+        // Classify the exact previous tree delta, not its message (hooks may
+        // rewrite the subject). No mutable in-memory cursor can be lost on restart.
+        let output = git(repo, &[
+            "--no-replace-objects", "diff-tree", "--no-commit-id", "--name-status",
+            "--no-renames", "-r", "-z", oid,
+        ], None).await?;
+        let mut records = output.stdout.split_terminator_nul();
+        let mut count = 0;
+        while let Some(kind) = records.next() {
+            if kind != b"D" || records.next().is_none_or(|path| path.is_empty()) {
+                return Ok(false);
+            }
+            count += 1;
+        }
+        Ok(count >= super::BULK_DELETE_MIN)
+    }
+
     /// Empty candidates still owe a truthful read-only follow-up. A foreign
     /// index/ref update is pending work, not permission to acquire/reset it.
     pub(super) async fn index_changed(&self, repo: &Path) -> Result<bool> {
@@ -305,13 +343,17 @@ impl Epoch {
         // few minutes for days with "captured staged intent exceeds strict
         // batch limit" while its journal reported Dispatch Starved for 99252s.
         //
-        // So the two limits stay separate. Captured intent gets its own much
-        // larger ceiling (`max_captured_staged_files`) that exists only to keep
-        // one commit's tree materialization bounded, not to police review size.
-        // The per-file guards below (excluded paths, oversized blobs) still
-        // apply unchanged, so this does not admit anything previously rejected.
+        // Captured intent has its own resource ceiling. A pure deletion can
+        // use a larger default since it introduces no payload; this must also
+        // work when recovering an installed index after a refusal or restart.
+        // Explicit captured limits and every per-file/tree guard still apply.
+        let limit = if self.deletion_only() {
+            policy.captured_deletion_limit()
+        } else {
+            policy.captured_stage_limit()
+        };
         ensure!(
-            self.snapshot.changed.len() <= policy.captured_stage_limit(),
+            self.snapshot.changed.len() <= limit,
             "captured staged intent exceeds strict batch limit"
         );
         let rejected = self.ineligible_paths(repo, policy, excluded).await?;
@@ -1032,6 +1074,29 @@ impl Staging {
         cleanup: bool,
         dry_run: bool,
     ) -> Result<Epoch> {
+        self.finish_candidate(repo, policy, excluded, cleanup, dry_run, None).await
+    }
+
+    pub(super) async fn finish_bulk_deletion(
+        self,
+        repo: &Path,
+        policy: &SyncPolicy,
+        excluded: &BTreeSet<String>,
+        missing: &[&dracon_git::types::DiffFile],
+        dry_run: bool,
+    ) -> Result<Epoch> {
+        self.finish_candidate(repo, policy, excluded, false, dry_run, Some(missing)).await
+    }
+
+    async fn finish_candidate(
+        self,
+        repo: &Path,
+        policy: &SyncPolicy,
+        excluded: &BTreeSet<String>,
+        cleanup: bool,
+        dry_run: bool,
+        bulk: Option<&[&dracon_git::types::DiffFile]>,
+    ) -> Result<Epoch> {
         if dry_run {
             return Ok(self.baseline);
         }
@@ -1040,16 +1105,27 @@ impl Staging {
         tokio::time::timeout_at(deadline, async {
             // Hygiene is ordinary-cycle only: a captured entry epoch must never
             // re-add, delete or widen operator staging.
-            let plan = super::hygiene::plan(
-                repo,
-                policy,
-                excluded,
-                &self.baseline.snapshot,
-                cleanup,
-                &self.admitted_large,
-                deadline,
-            )
-            .await?;
+            let plan = if let Some(missing) = bulk {
+                // Subtract the exact admitted baseline paths. No wildcards or
+                // giant argv, worktree reads/filters, or opaque path manifests
+                // in the spool. Reuse the same immutable tree writer as commit.
+                let mut candidate = self.baseline.snapshot.clone();
+                for entry in missing {
+                    ensure!(Instant::now() < deadline, "bulk deletion selection deadline expired");
+                    ensure!(self.baseline.can_bulk_delete(entry), "bulk deletion path not an eligible baseline entry");
+                    ensure!(candidate.entries.remove(entry.path.as_os_str().as_encoded_bytes()).is_some(),
+                        "duplicate bulk deletion path");
+                }
+                let tree = candidate.materialize_tree(repo, deadline).await?;
+                run_index_git(repo, &["--no-replace-objects", "read-tree", &tree], 3600,
+                    "select bulk deletion candidate", Some(&self.index)).await?;
+                None
+            } else {
+                super::hygiene::plan(
+                    repo, policy, excluded, &self.baseline.snapshot, cleanup,
+                    &self.admitted_large, deadline,
+                ).await?
+            };
             if let Some(plan) = &plan {
                 // Index-side work happens FIRST: writing ignore rules before
                 // staging would make an ordinary `git add` refuse the very
@@ -1267,6 +1343,17 @@ impl Staging {
                 PathBuf::from(std::str::from_utf8(&actual_index.stdout)?.trim_end_matches('\n'));
             let mut lock = acquire_epoch_lock(actual_index.with_extension("lock"))?;
             self.baseline.unchanged(repo, &lock).await?;
+            if let Some(missing) = bulk {
+                ensure!(epoch.deletion_only(), "bulk candidate contains new payload");
+                for entry in missing {
+                    ensure!(Instant::now() < deadline, "bulk deletion recheck deadline expired");
+                    // lstat distinguishes a returning dangling symlink from
+                    // absence; permission/I/O failures are not deletions.
+                    ensure!(std::fs::symlink_metadata(repo.join(&entry.path))
+                        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound),
+                        EpochConflict::DeletionPathReturned);
+                }
+            }
             lock.install_index(repo, &self.index, &actual_index, deadline)
                 .await?;
             // The returned identities are the proven private candidate, not

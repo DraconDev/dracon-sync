@@ -4273,6 +4273,9 @@ async fn publish_backlog_after_index_deferral(
     Ok(Some(SyncOutcome::Blocked))
 }
 
+const BULK_DELETE_MIN: usize = 100;
+const BULK_DELETE_SUBJECT: &str = "auto: bulk deletion (";
+
 async fn stage_commit_and_push(
     svc: &GitService,
     ctx: &mut SyncContext<'_>,
@@ -4307,6 +4310,37 @@ async fn stage_commit_and_push(
                 #[cfg(not(target_os = "linux"))]
                 anyhow::bail!("explicit excluded restore needs atomic no-replace/exchange support; files retained");
             }
+            // Deletion-only epochs carry no new worktree payload. After a
+            // bulk commit, give content the next turn even if another full
+            // deletion batch is already waiting (including after restart).
+            let bulk_limit = policy.captured_deletion_limit().min(SyncPolicy::MAX_BULK_DELETIONS);
+            let missing: Vec<_> = if bulk_limit >= BULK_DELETE_MIN {
+                to_stage.iter().filter(|entry| baseline.can_bulk_delete(entry))
+                    .take(bulk_limit).collect()
+            } else {
+                Vec::new()
+            };
+            let bulk_ready = missing.len() >= BULK_DELETE_MIN;
+            let yield_to_content = bulk_ready
+                && to_stage.iter().any(|entry| entry.status != dracon_git::types::FileStatus::Deleted)
+                && baseline.follows_bulk_deletion(repo).await?;
+            if bulk_ready && !yield_to_content {
+                let staging = staged_epoch::Staging::new(repo, baseline).await?;
+                eprintln!("📦 {} staging {} tracked removals as one deletion-only epoch", repo.display(), missing.len());
+                return staging.finish_bulk_deletion(repo, policy, ctx.excluded_dir_names, &missing, dry_run).await.map(Some).or_else(|err| {
+                    if staged_epoch::is_conflict(&err) {
+                        eprintln!("⏳ {} bulk deletion deferred; concurrent intent retained: {err:#}", repo.display());
+                        Ok(None)
+                    } else {
+                        Err(err)
+                    }
+                });
+            }
+            // Classify gitlinks from the captured index, not an argv-sized
+            // ls-tree invocation (which fails on repositories this large).
+            let (gitlink_entries, regular_entries): (Vec<_>, Vec<_>) = to_stage.iter()
+                .filter(|entry| !yield_to_content || entry.status != dracon_git::types::FileStatus::Deleted)
+                .partition(|entry| baseline.is_gitlink(&entry.path));
             let staging = staged_epoch::Staging::new(repo, baseline).await?
                 .with_large_candidates(to_restore);
 
@@ -4326,36 +4360,7 @@ async fn stage_commit_and_push(
                 );
             }
 
-            // FIX (goal mr0xseig-fn9bbd): split `to_stage` into gitlink
-            // pointer updates vs regular files. Gitlink entries are staged
-            // without recursion (`git add <path>`) so the parent's index
-            // records the new submodule SHA without walking into the
-            // submodule's working tree. Regular files keep their existing
-            // recursion-and-`git add -A` path.
-            //
-            // CHANGED 2026-09-17 (sync-convergence follow-up): the partition
-            // previously called per-path `is_gitlink` — one `git ls-tree HEAD`
-            // subprocess PER FILE. Measured on this box (20-file fixture,
-            // load ~70-90): stage_enter → first add_spawn took ~5.7s for 20
-            // files; a 100-file commit never reached `git add` within the
-            // 20s probe window. `tracked_gitlink_set` resolves the same
-            // classification with ONE `git ls-tree HEAD -- <all candidates>`
-            // call (already used by the commit-subject path). Paths absent
-            // from HEAD (new untracked files) cannot be gitlinks, so only
-            // paths present in the returned set partition as gitlinks —
-            // identical semantics, O(1) spawns instead of O(N).
-            let candidates: Vec<String> = to_stage
-                .iter()
-                .map(|e| e.path.to_string_lossy().to_string())
-                .collect();
-            let gitlink_set = tracked_gitlink_set(repo, &candidates);
-            let (gitlink_entries, regular_entries): (
-                Vec<dracon_git::types::DiffFile>,
-                Vec<dracon_git::types::DiffFile>,
-            ) = to_stage
-                .iter()
-                .cloned()
-                .partition(|e| gitlink_set.contains(&e.path.to_string_lossy().to_string()));
+            // Gitlink pointers are still staged without directory recursion.
             let gitlink_paths: Vec<String> = gitlink_entries
                 .iter()
                 .map(|e| e.path.to_string_lossy().to_string())
@@ -4508,8 +4513,6 @@ async fn stage_commit_and_push(
     };
     let committed_entries = epoch.entries()?;
 
-    let blast_radius = format_blast_radius(repo, inspect_task_transitions(repo).await);
-
     let version_bumped = false;
     let mut pending_local = false;
     let mut deferred_ignore: Option<(Vec<String>, tokio::time::Instant)> = None;
@@ -4598,8 +4601,14 @@ async fn stage_commit_and_push(
         }));
     }
 
-    // Use blast radius as commit message
-    let msg = blast_radius;
+    // A bulk deletion does not need a repository-sized numstat, content
+    // diff, or path argv to construct the subject. Generate it from the
+    // verified index delta, including on a retry after a hook refusal.
+    let msg = if epoch.deletion_only() && committed_entries.len() >= BULK_DELETE_MIN {
+        format!("{BULK_DELETE_SUBJECT}{} tracked paths)", committed_entries.len())
+    } else {
+        format_blast_radius(repo, inspect_task_transitions(repo).await)
+    };
 
     // ADDED 2026-07-21 (v0.112.33, audit M10/F0.3): pre-commit
     // identity guard — re-verify ownership FRESH (no cache) before
