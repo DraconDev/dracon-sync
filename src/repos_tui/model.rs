@@ -28,7 +28,6 @@ pub(super) struct Snapshot {
 #[derive(Default)]
 pub(super) struct Fleet {
     pub mode: String,
-    pub spool: Option<(usize, u64)>,
     pub memory: Option<bool>,
     pub publishers: Option<(usize, usize)>,
     pub stuck: usize,
@@ -390,12 +389,14 @@ fn activity(
 pub(super) struct Job<T> {
     cancel: Option<oneshot::Sender<()>>,
     pub result: oneshot::Receiver<Result<T>>,
+    pub started: std::time::Instant,
 }
 
 impl<T: Send + 'static> Job<T> {
-    pub fn start<F>(work: F) -> Result<Self>
+    pub fn start<F, Fut>(work: F) -> Result<Self>
     where
-        F: std::future::Future<Output = Result<T>> + Send + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T>>,
     {
         let (sender, result) = oneshot::channel();
         let (cancel, mut cancelled) = oneshot::channel();
@@ -409,7 +410,7 @@ impl<T: Send + 'static> Job<T> {
                     Ok(runtime) => runtime.block_on(async {
                         tokio::select! { biased;
                             _ = &mut cancelled => None,
-                            value = work => Some(value),
+                            value = async { work().await } => Some(value),
                         }
                     }),
                     Err(error) => Some(Err(error.into())),
@@ -422,7 +423,13 @@ impl<T: Send + 'static> Job<T> {
         Ok(Self {
             cancel: Some(cancel),
             result,
+            started: std::time::Instant::now(),
         })
+    }
+
+    // Keep ownership of the slot even if a filesystem call cannot be interrupted.
+    pub fn expire(&mut self, budget: std::time::Duration) -> bool {
+        self.started.elapsed() >= budget && self.cancel.take().is_some()
     }
 
     pub async fn stop(&mut self) {
@@ -447,24 +454,24 @@ fn discover(opts: &Options) -> Result<(Vec<PathBuf>, u64)> {
     Ok((repos, spool_floor))
 }
 
-fn inventory_sync(repos: &[PathBuf], floor: u64) -> Result<(usize, u64)> {
+pub(super) async fn inventory(opts: Options) -> Result<(usize, u64)> {
+    let (repos, floor) = discover(&opts)?;
     let mut total = (0usize, 0u64);
     let mut seen = std::collections::HashSet::new();
     for repo in repos {
-        let Some(gitdir) = crate::git::path_gitdir(repo) else {
-            continue;
-        };
+        let gitdir = crate::git::path_gitdir(&repo).context("cannot resolve watched Git directory")?;
         if seen.insert(gitdir.clone()) {
             let (dirs, bytes) = crate::git::monitor_spool_inventory(&gitdir, floor)?;
             total.0 = total.0.saturating_add(dirs);
             total.1 = total.1.saturating_add(bytes);
         }
+        tokio::task::yield_now().await;
     }
     Ok(total)
 }
 
 pub(super) async fn collect(opts: Options) -> Result<Snapshot> {
-    let (repos, spool_floor) = discover(&opts)?;
+    let (repos, _) = discover(&opts)?;
     let total = repos.len();
     let rows = async {
         let selected: Vec<_> = repos
@@ -504,7 +511,6 @@ pub(super) async fn collect(opts: Options) -> Result<Snapshot> {
         )
     };
     let rows = rows.await?;
-    let spool = inventory_sync(&repos, spool_floor).ok();
     let pause_requested = crate::policy::freeze_state_readonly(&opts.policy).is_some();
     let now = crate::policy::timestamp_secs();
     let scheduler = scheduler_evidence::load().filter(|s| s.is_fresh(now));
@@ -515,7 +521,6 @@ pub(super) async fn collect(opts: Options) -> Result<Snapshot> {
     let stuck = daemon::load_stuck_push_repos();
     let mut fleet = Fleet {
         mode,
-        spool,
         stuck: stuck.len(),
         inspected: total,
         ..Default::default()
@@ -545,9 +550,7 @@ pub(super) async fn collect(opts: Options) -> Result<Snapshot> {
             daemon::current_publication_failure(
                 failure,
                 git.as_ref().and_then(|g| g.tip.as_deref()),
-            ) && !push
-                .as_ref()
-                .is_some_and(|p| p.succeeded && p.attempted_at >= failure.last_error_at)
+            )
         });
         let first = git
             .as_ref()
