@@ -95,6 +95,20 @@ fn safe_text(s: &str) -> String {
         .collect()
 }
 
+#[cfg(test)]
+mod safety_tests {
+    use super::safe_text;
+
+    #[test]
+    fn terminal_observations_strip_controls_bidi_and_are_bounded() {
+        let value = format!("ok\u{1b}[31m\u{202e}danger{}", "x".repeat(600));
+        let safe = safe_text(&value);
+        assert_eq!(safe, format!("ok[31mdanger{}", "x".repeat(489)));
+        assert!(safe.chars().all(|c| !c.is_control()));
+        assert!(safe.chars().count() <= 500);
+    }
+}
+
 impl App {
     fn apply(&mut self, mut next: Snapshot) {
         if next.fleet.spool.is_some() {
