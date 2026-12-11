@@ -1,358 +1,306 @@
-//! Read-only live repository monitor for the interactive `repos` command.
+//! Read-only live repository monitor for `dracon-sync repos`.
+mod model;
+
 use anyhow::{Context, Result};
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind},
+    cursor::{Hide, Show},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use model::{name, Row, Snapshot, State};
 use ratatui::{
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
     Frame, Terminal,
 };
-use serde::Deserialize;
-use std::{
-    collections::{HashMap, VecDeque},
-    io::{self, IsTerminal},
-    process::Stdio,
-    time::{Duration, Instant},
-};
+use std::{collections::{HashMap, VecDeque}, io::{self, IsTerminal}, path::PathBuf, time::{Duration, Instant}};
 
-#[derive(Debug, Deserialize, Clone)]
-struct Payload {
-    repos: usize,
-    ok: usize,
-    active: usize,
-    warn: usize,
-    concern: usize,
-    pending: usize,
-    failures: usize,
-    rows: Vec<Row>,
+pub(crate) struct Options {
+    pub policy: PathBuf,
+    pub repo: Option<String>,
+    pub filter: Option<String>,
+    pub sort: String,
+    pub only_concern: bool,
+    pub only_warn: bool,
+    pub full_path: bool,
 }
 
-#[derive(Debug, Deserialize, Clone)]
-impl Payload {
-    fn empty() -> Self {
-        Self { repos: 0, ok: 0, active: 0, warn: 0, concern: 0, pending: 0, failures: 0, rows: Vec::new() }
+const POLL: Duration = Duration::from_millis(120);
+const REFRESH: Duration = Duration::from_secs(4);
+const SPOOL_REFRESH: Duration = Duration::from_secs(60);
+const DEADLINE: Duration = Duration::from_secs(24);
+
+struct Screen;
+impl Screen {
+    fn enter() -> Result<Self> {
+        enable_raw_mode().context("enable terminal raw mode")?;
+        let guard = Self;
+        execute!(io::stdout(), EnterAlternateScreen, Hide)?;
+        Ok(guard)
+    }
+}
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
     }
 }
 
-struct Row {
-    repo: String,
-    state_flags: Vec<String>,
-    branch: String,
-    upstream: String,
-    modified: usize,
-    staged: usize,
-    untracked: usize,
-    ahead: usize,
-    behind: usize,
-    last_when: String,
-    last_msg: String,
-    last_push: String,
-    push_status: String,
-    push_error: String,
-    concern: bool,
-    warn: bool,
-    active: bool,
-    hint: String,
-    state_cause_label: String,
-    health: serde_json::Value,
-}
-
+#[derive(Default)]
 struct App {
-    payload: Payload,
-    selected: usize,
-    help: bool,
-    full_detail: bool,
-    last_refresh: Instant,
+    view: Snapshot,
+    selected: Option<PathBuf>,
+    list: ListState,
+    panel: Panel,
+    scroll: u16,
+    events: VecDeque<ObservedEvent>,
     last_error: Option<String>,
-    force_refresh: bool,
-    previous: HashMap<String, String>,
-    events: VecDeque<String>,
-    args: Vec<String>,
+    refreshing: bool,
+    refresh_requested: bool,
+    spool_sample: Option<Instant>,
 }
 
-pub(crate) async fn run(
-    repo: Option<&str>,
-    only_concern: bool,
-    only_warn: bool,
-    filter: Option<&str>,
-    sort: &str,
-) -> Result<()> {
-    anyhow::ensure!(io::stdout().is_terminal(), "the live TUI needs an interactive terminal; use `dracon-sync repos --table` or `--json` when output is redirected");
-    let mut args = vec![
-        "repos".to_owned(),
-        "--json".to_owned(),
-        "--observe-only".to_owned(),
-        "--sort".to_owned(),
-        sort.to_owned(),
-    ];
-    if let Some(repo) = repo {
-        args.extend([repo.to_owned()]);
-    }
-    if only_concern {
-        args.push("--only-concern".to_owned());
-    }
-    if only_warn {
-        args.push("--only-warn".to_owned());
-    }
-    if let Some(filter) = filter {
-        args.extend(["--filter".to_owned(), filter.to_owned()]);
-    }
-    let mut app = App {
-        payload: Payload::empty(),
-        selected: 0,
-        help: false,
-        full_detail: false,
-        last_refresh: Instant::now(),
-        last_error: None,
-        force_refresh: false,
-        previous: HashMap::new(),
-        events: VecDeque::new(),
-        args,
-    };
-    app.record_changes();
+#[derive(Default, PartialEq, Eq)]
+enum Panel { #[default] Monitor, Detail, Help }
 
-    enable_raw_mode().context("enable terminal raw mode")?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    let result = event_loop(&mut terminal, &mut app).await;
-    disable_raw_mode().ok();
-    execute!(terminal.backend_mut(), LeaveAlternateScreen).ok();
-    terminal.show_cursor().ok();
-    result
-}
+struct ObservedEvent { stamp: u64, kind: &'static str, name: String, detail: String }
 
-async fn event_loop(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    app: &mut App,
-) -> Result<()> {
-    let mut refresh = tokio::time::interval(Duration::from_secs(2));
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut in_flight = false;
-    start_refresh(app, &tx, &mut in_flight);
-    loop {
-        terminal.draw(|frame| draw(frame, app))?;
-        tokio::select! {
-            Some(result) = rx.recv() => {
-                in_flight = false;
-                match result {
-                    Ok(payload) => {
-                        app.payload = payload;
-                        app.last_error = None;
-                        app.last_refresh = Instant::now();
-                        app.record_changes();
-                    }
-                    Err(error) => app.last_error = Some(format!("refresh failed: {error:#}")),
-                }
-            }
-            _ = refresh.tick() => {
-                if !in_flight { start_refresh(app, &tx, &mut in_flight); }
-            }
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                if app.force_refresh && !in_flight {
-                    app.force_refresh = false;
-                    start_refresh(app, &tx, &mut in_flight);
-                }
-                while event::poll(Duration::from_millis(0))? {
-                    if let Event::Key(key) = event::read()? {
-                        if key.kind == KeyEventKind::Press && handle_key(app, key) {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn start_refresh(
-    app: &App,
-    tx: &tokio::sync::mpsc::UnboundedSender<Result<Payload>>,
-    in_flight: &mut bool,
-) {
-    let args = app.args.clone();
-    let tx = tx.clone();
-    *in_flight = true;
-    tokio::spawn(async move {
-        let result = fetch(&args).await;
-        let _ = tx.send(result);
-    });
-}
-
-async fn fetch(args: &[String]) -> Result<Payload> {
-    let exe = std::env::current_exe().context("resolve dracon-sync executable")?;
-    let mut child = tokio::process::Command::new(exe)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("run JSON repository report")?;
-    child.kill_on_drop(true);
-    let output = child.wait_with_output().await.context("wait for JSON repository report")?;
-    anyhow::ensure!(output.status.success(), "JSON report exited with {}: {}", output.status, String::from_utf8_lossy(&output.stderr).trim());
-    serde_json::from_slice(&output.stdout).context("parse JSON repository report")
-}
-
-fn handle_key(app: &mut App, key: KeyEvent) -> bool {
-    match key.code {
-        KeyCode::Char('q') | KeyCode::Esc => true,
-        KeyCode::Char('h') | KeyCode::Char('?') => {
-            app.help = !app.help;
-            false
-        }
-        KeyCode::Char('d') | KeyCode::Enter => {
-            app.full_detail = !app.full_detail;
-            false
-        }
-        KeyCode::Up | KeyCode::Char('k') => {
-            app.selected = app.selected.saturating_sub(1);
-            false
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            if !app.payload.rows.is_empty() {
-                app.selected = (app.selected + 1).min(app.payload.rows.len() - 1);
-            }
-            false
-        }
-        KeyCode::Char('r') => {
-            app.force_refresh = true;
-            false
-        }
-        _ => false,
-    }
+fn safe_text(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).take(500).collect()
 }
 
 impl App {
-    fn record_changes(&mut self) {
-        if self.payload.rows.is_empty() {
-            self.selected = 0;
-            return;
+    fn apply(&mut self, mut next: Snapshot) {
+        if next.fleet.spool.is_some() {
+            self.spool_sample = Some(Instant::now());
+        } else {
+            next.fleet.spool = self.view.fleet.spool;
         }
-        self.selected = self.selected.min(self.payload.rows.len() - 1);
-        for row in &self.payload.rows {
-            let current = format!("{}|{}|{}|{}", row.state_cause_label, row.push_status, row.ahead, row.behind);
-            if let Some(previous) = self.previous.insert(row.repo.clone(), current.clone()) {
-                if previous != current {
-                    let name = row.repo.rsplit('/').next().unwrap_or(&row.repo);
-                    self.events.push_front(format!("{name}: {previous} → {current}"));
+        let old = self.view.rows.iter().map(|r| (&r.path, r)).collect::<HashMap<_, _>>();
+        for row in &next.rows {
+            let Some(before) = old.get(&row.path) else { continue };
+            let mut add = |kind, detail: String| {
+                self.events.push_front(ObservedEvent { stamp: next.sampled, kind, name: name(&row.path).to_owned(), detail });
+                self.events.truncate(64);
+            };
+            if let (Some(a), Some(b)) = (&before.git, &row.git) {
+                if b.tip.is_some() && a.tip != b.tip {
+                    add("COMMIT", format!("HEAD advanced/changed: {}", b.subject));
                 }
-            } else {
-                let name = row.repo.rsplit('/').next().unwrap_or(&row.repo);
-                self.events.push_front(format!("{name}: observed as {}", row.state_cause_label));
+            }
+            if let Some(push) = row.push.as_ref().filter(|p| before.push.as_ref() != Some(*p)) {
+                add(if push.succeeded { "PUBLISHED" } else { "PUSH FAILED" }, "daemon recorded a push attempt".into());
+            }
+            if before.concern.is_some() && row.concern.is_none() && row.git.is_some() && row.state == State::Clean {
+                add("RESOLVED", "previous concern cleared; checkout up to date".into());
+            } else if row.concern.is_some() && row.concern != before.concern {
+                add("REVIEW", "new current concern; see details".into());
+            }
+            if row.state != before.state || row.phase != before.phase {
+                add(row.state.label(), row.phase.into());
             }
         }
-        while self.events.len() > 12 {
-            self.events.pop_back();
+        self.view = next;
+        let index = self.selected.as_ref().and_then(|p| self.view.rows.iter().position(|r| &r.path == p))
+            .or_else(|| (!self.view.rows.is_empty()).then_some(self.list.selected().unwrap_or(0).min(self.view.rows.len().saturating_sub(1))));
+        self.select(index);
+        self.last_error = None;
+    }
+
+    fn select(&mut self, index: Option<usize>) {
+        self.list.select(index);
+        let path = index.and_then(|i| self.view.rows.get(i)).map(|row| row.path.clone());
+        if self.selected != path { self.scroll = 0; }
+        self.selected = path;
+    }
+
+    fn key(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'z')) { return true; }
+        match key.code {
+            KeyCode::Char('q') => return true,
+            KeyCode::Esc if self.panel == Panel::Monitor => return true,
+            KeyCode::Esc => { self.panel = Panel::Monitor; self.scroll = 0; }
+            KeyCode::Char('h' | '?') => { self.panel = if self.panel == Panel::Help { Panel::Monitor } else { Panel::Help }; self.scroll = 0; }
+            KeyCode::Enter | KeyCode::Char('d') => { self.panel = if self.panel == Panel::Detail { Panel::Monitor } else { Panel::Detail }; self.scroll = 0; }
+            KeyCode::Char('r') => self.refresh_requested = true,
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(5),
+            KeyCode::PageDown if self.panel != Panel::Monitor => self.scroll = self.scroll.saturating_add(5).min(80),
+            KeyCode::Up | KeyCode::Char('k') if self.panel == Panel::Monitor => self.select(self.list.selected().map(|i| i.saturating_sub(1))),
+            KeyCode::Down | KeyCode::Char('j') if self.panel == Panel::Monitor => self.select(self.list.selected().map(|i| (i + 1).min(self.view.rows.len().saturating_sub(1)))),
+            _ => {}
+        }
+        false
+    }
+}
+
+pub(crate) async fn run(opts: Options) -> Result<()> {
+    anyhow::ensure!(io::stdin().is_terminal() && io::stdout().is_terminal(),
+        "the live monitor requires terminal input and output; use `dracon-sync repos --table` or `--json` for scripts");
+    #[cfg(unix)]
+    let shutdown = {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
+        let mut hup = signal(SignalKind::hangup())?;
+        let mut suspend = signal(SignalKind::from_raw(libc::SIGTSTP))?;
+        async move { tokio::select! { _ = term.recv() => {}, _ = int.recv() => {}, _ = hup.recv() => {}, _ = suspend.recv() => {} } }
+    };
+    #[cfg(not(unix))]
+    let shutdown = async { let _ = tokio::signal::ctrl_c().await; };
+    let _screen = Screen::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    tokio::select! {
+        result = event_loop(&mut terminal, &opts) => result,
+        _ = shutdown => Ok(()),
+    }
+}
+
+async fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, opts: &Options) -> Result<()> {
+    let mut app = App::default();
+    let mut poll = tokio::time::interval(POLL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next = Instant::now();
+    let mut observation = None;
+    loop {
+        if observation.is_none() && (app.refresh_requested || Instant::now() >= next) {
+            app.refresh_requested = false;
+            app.refreshing = true;
+            let spools = app.spool_sample.is_none_or(|when| when.elapsed() >= SPOOL_REFRESH);
+            observation = Some(Box::pin(tokio::time::timeout(DEADLINE, model::collect(opts, spools))));
+        }
+        terminal.draw(|frame| draw(frame, &mut app, opts.full_path))?;
+        tokio::select! {
+            result = async {
+                match observation.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                observation = None;
+                app.refreshing = false;
+                next = Instant::now() + REFRESH;
+                match result {
+                    Ok(Ok(snapshot)) => app.apply(snapshot),
+                    Ok(Err(error)) => { app.last_error = Some(safe_text(&error.to_string())); next += REFRESH; }
+                    Err(_) => { app.last_error = Some("observation deadline exceeded".into()); next += REFRESH; }
+                }
+            }
+            _ = poll.tick() => {
+                // Bounded per tick so key-repeat cannot starve refresh completion.
+                for _ in 0..32 {
+                    if !event::poll(Duration::ZERO)? { break; }
+                    if let Event::Key(key) = event::read()? {
+                        if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) && app.key(key) { return Ok(()); }
+                    }
+                }
+            }
         }
     }
 }
 
-fn draw(frame: &mut Frame<'_>, app: &App) {
+fn draw(frame: &mut Frame<'_>, app: &mut App, full_path: bool) {
     let area = frame.area();
-    if app.help {
-        draw_help(frame, area);
-        return;
-    }
-    let rows_height = if app.full_detail { 5 } else { area.height.saturating_sub(10) };
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(rows_height), Constraint::Length(7)])
-        .split(area);
-    draw_header(frame, app, vertical[0]);
-    let body = if app.full_detail {
-        Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
-            .split(vertical[1])
+    let [head, body, events, foot] = Layout::vertical([Constraint::Length(if area.width < 85 { 7 } else { 5 }), Constraint::Min(1), Constraint::Length(if app.panel == Panel::Monitor && area.height >= 19 { 5 } else { 0 }), Constraint::Length(1)]).areas(area);
+    draw_header(frame, app, head);
+    if app.panel == Panel::Help {
+        frame.render_widget(Paragraph::new(HELP).block(Block::bordered().title(" Help / legend ")).wrap(Wrap { trim: true }).scroll((app.scroll, 0)), body);
+    } else if app.panel == Panel::Detail {
+        draw_detail(frame, app, body);
+    } else if body.width >= 98 {
+        let [left, right] = Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(body);
+        draw_list(frame, app, left, full_path);
+        draw_detail(frame, app, right);
     } else {
-        Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
-            .split(vertical[1])
-    };
-    draw_repo_list(frame, app, body[0]);
-    draw_detail(frame, app, body[1]);
-    draw_events(frame, app, vertical[2]);
+        draw_list(frame, app, body, full_path);
+    }
+    if events.height > 0 {
+        let now = crate::policy::timestamp_secs();
+        let lines = if app.events.is_empty() { vec![Line::from("No changes observed since the monitor opened")] } else {
+            app.events.iter().take(events.height.saturating_sub(2) as usize).map(|e| Line::from(format!("{} ago · {} · {} · {}", age(now.saturating_sub(e.stamp)), e.kind, safe_text(&e.name), safe_text(&e.detail)))).collect()
+        };
+        frame.render_widget(Paragraph::new(lines).block(Block::bordered().title(" Recent observed events ")), events);
+    }
+    frame.render_widget(Paragraph::new(" q quit  ↑↓ select  Enter detail  r refresh  ? legend ").style(Style::default().fg(Color::Cyan)), foot);
+}
+
+fn age(secs: u64) -> String {
+    if secs >= 3600 { format!("{}h{}m", secs / 3600, secs % 3600 / 60) }
+    else if secs >= 60 { format!("{}m{}s", secs / 60, secs % 60) }
+    else { format!("{secs}s") }
 }
 
 fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let p = &app.payload;
-    let health = if p.failures > 0 || p.concern > 0 { "CONCERNS" } else { "RUNNING" };
-    let line = Line::from(vec![
-        Span::styled(" dracon-sync ", Style::default().add_modifier(Modifier::BOLD)),
-        Span::raw(format!("· {health} · {} repos · ", p.repos)),
-        Span::styled(format!("{} clean", p.ok), Style::default().fg(Color::Green)),
-        Span::raw(format!(" · {} active · {} queued · {} warn · {} concern", p.active, p.pending, p.warn, p.concern)),
-        Span::raw(format!(" · refreshed {}s ago", app.last_refresh.elapsed().as_secs())),
-    ]);
-    let error = app.last_error.as_deref().unwrap_or("q quit · j/k or arrows select · Enter/d detail · r refresh · h help");
-    let text = vec![line, Line::from(Span::styled(error, Style::default().fg(if app.last_error.is_some() { Color::Red } else { Color::DarkGray })) )];
-    frame.render_widget(Paragraph::new(text).block(Block::default().borders(Borders::ALL).title(" live monitor ")), area);
-}
-
-fn draw_repo_list(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let items: Vec<ListItem> = app.payload.rows.iter().map(|row| {
-        let name = row.repo.rsplit('/').next().unwrap_or(&row.repo);
-        let status = if row.concern { "CONCERN" } else if row.active { "ACTIVE" } else if row.warn { "WARN" } else if row.ahead > 0 || row.behind > 0 { "QUEUED" } else { "CLEAN" };
-        let color = if row.concern { Color::Red } else if row.warn { Color::Yellow } else if row.active { Color::Cyan } else if status == "CLEAN" { Color::Green } else { Color::Yellow };
-        ListItem::new(Line::from(vec![Span::styled(format!("{status:<7}"), Style::default().fg(color)), Span::raw(format!(" {name:<30} ")), Span::styled(format!("{} ↑{} ↓{}", row.state_cause_label, row.ahead, row.behind), Style::default().fg(color))]))
-    }).collect();
-    let mut state = ListState::default();
-    if !items.is_empty() { state.select(Some(app.selected)); }
-    frame.render_stateful_widget(List::new(items).block(Block::default().borders(Borders::ALL).title(" repositories ")).highlight_style(Style::default().add_modifier(Modifier::REVERSED)), area, &mut state);
-}
-
-fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let Some(row) = app.payload.rows.get(app.selected) else {
-        frame.render_widget(Paragraph::new("No repositories match the current filter").block(Block::default().borders(Borders::ALL).title(" details ")), area);
-        return;
+    let f = &app.view.fleet;
+    let rows = &app.view.rows;
+    let count = |state| rows.iter().filter(|r| r.state == state).count();
+    let mem = match f.memory { Some(true) => "held", Some(false) => "open", None => "unknown" };
+    let publication = f.publishers.map_or_else(|| "unknown".into(), |(active, queued)| format!("{active} active / {queued} waiting"));
+    let spool = f.spool.map_or_else(|| "unknown".into(), |(dirs, bytes)| {
+        format!("{dirs} / {}{}", crate::git::human_bytes(bytes), if bytes >= crate::SPOOL_BACKLOG_ALERT_BYTES { " !" } else { "" })
+    });
+    let now = crate::policy::timestamp_secs();
+    let freshness = if app.view.sampled == 0 { "Loading repository observations".into() } else {
+        format!("{}sample {} ago", if app.last_error.is_some() || now.saturating_sub(app.view.sampled) > 30 { "STALE · " } else { "" }, age(now.saturating_sub(app.view.sampled)))
     };
-    let name = row.repo.rsplit('/').next().unwrap_or(&row.repo);
-    let health = row.health.get("current").and_then(|v| v.as_str()).unwrap_or("unknown");
-    let phase = row.health.get("scheduler").and_then(|v| v.get("phase")).and_then(|v| v.as_str()).unwrap_or("unknown");
+    let sample = app.last_error.as_ref().map_or(freshness.clone(), |error| format!("{freshness} · {error}"));
     let text = vec![
-        Line::from(Span::styled(format!("{name} · {health}"), Style::default().add_modifier(Modifier::BOLD))),
-        Line::from(format!("path: {}", row.repo)),
-        Line::from(format!("branch: {}  upstream: {}", row.branch, row.upstream)),
-        Line::from(format!("phase: {phase}  changes: M{} S{} U{}", row.modified, row.staged, row.untracked)),
-        Line::from(format!("A/B: ↑{} ↓{}  push: {} {}", row.ahead, row.behind, row.push_status, row.last_push)),
-        Line::from(format!("flags: {}", row.state_flags.join(", "))),
-        Line::from(format!("last: {} · {}", row.last_when, row.last_msg)),
-        if row.push_error.is_empty() {
-            Line::from("push detail: none")
-        } else {
-            Line::from(Span::styled(format!("push detail: {}", row.push_error), Style::default().fg(Color::Red)))
-        },
-        Line::from(Span::styled(format!("hint: {}", row.hint), Style::default().fg(Color::DarkGray))),
+        Line::from(vec![Span::styled(" dracon-sync ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)), Span::raw(format!("· {} · {} watched / {} shown · {} clean · {} queued · {} review · {} incomplete", if f.mode.is_empty() { "unobserved" } else { &f.mode }, f.inspected, rows.len(), count(State::Clean), count(State::Queued), rows.iter().filter(|r| r.concern.is_some()).count(), f.incomplete))]),
+        Line::from(format!(" memory {mem} | publication {publication} | aged spools {spool} | {} recorded push holds", f.stuck)),
+        Line::from(format!(" {sample}{}", if app.refreshing { " · refreshing" } else { "" })),
     ];
-    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }).block(Block::default().borders(Borders::ALL).title(" selected repository ")), area);
+    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }).block(Block::bordered().title(" Live repository monitor ")), area);
 }
 
-fn draw_events(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let lines: Vec<Line> = if app.events.is_empty() { vec![Line::from("No state transitions observed yet")] } else { app.events.iter().map(|event| Line::from(event.as_str())).collect() };
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(Block::default().borders(Borders::ALL).title(" recent state transitions ")), area);
+fn row_color(row: &Row) -> Color {
+    if row.concern.is_some() { return Color::Red; }
+    match row.state {
+        State::Clean => Color::Green,
+        State::Working | State::Publishing => Color::Cyan,
+        State::Unknown => Color::Gray,
+        _ => Color::Yellow,
+    }
+}
+fn counts(row: &Row) -> String {
+    row.git.as_ref().and_then(|g| g.delta).map_or_else(|| "?/?".into(), |(a,b)| format!("{a}/{b}"))
+}
+fn draw_list(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool) {
+    let items: Vec<ListItem> = app.view.rows.iter().map(|row| {
+        let label = if full_path { row.path.to_string_lossy() } else { name(&row.path).into() };
+        let time = row.age.map_or_else(|| "—".into(), age);
+        ListItem::new(Line::from(vec![
+            Span::styled(format!("{:<10} ", row.state.label()), Style::default().fg(row_color(row))),
+            Span::raw(format!("{}  {:>7} {:>6}  ", if row.concern.is_some() { "!" } else { " " }, counts(row), time)),
+            Span::raw(safe_text(&label)),
+        ]))
+    }).collect();
+    let block = Block::bordered().title(" Repositories  ·  A/B  ·  phase age ");
+    if items.is_empty() {
+        frame.render_widget(Paragraph::new(if app.view.sampled == 0 { "Waiting for the first sample…" } else { "No repositories match" }).block(block), area);
+    } else {
+        frame.render_stateful_widget(List::new(items).block(block).highlight_symbol("› ").highlight_style(Style::default().add_modifier(Modifier::REVERSED)), area, &mut app.list);
+    }
+}
+fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let mut text = Vec::new();
+    if let Some(row) = app.list.selected().and_then(|i| app.view.rows.get(i)) {
+        let sampled = app.view.sampled;
+        text.push(Line::styled(safe_text(name(&row.path)), Style::default().fg(row_color(row)).add_modifier(Modifier::BOLD)));
+        text.push(Line::from(safe_text(&row.path.to_string_lossy())));
+        text.push(Line::from(format!("{} · {} · age {}", row.state.label(), row.phase, row.age.map_or_else(|| "not measured".into(), age))));
+        if let Some(g) = &row.git {
+            text.push(Line::from(format!("Branch {} → {} · A/B {}", safe_text(&g.branch), safe_text(g.upstream.as_deref().unwrap_or("no upstream")), counts(row))));
+            text.push(Line::from(format!("Worktree candidates {} · staged {} · untracked {}", g.modified, g.staged, g.untracked)));
+            if g.tip.is_some() { text.push(Line::from(format!("Commit {} ago · {}", age(sampled.saturating_sub(g.committed_at)), safe_text(&g.subject)))); }
+        }
+        text.push(Line::from(row.push.as_ref().map_or_else(|| "Last observed push: unknown".into(), |p| format!("Last observed push: {} · {} ago", if p.succeeded { "OK" } else { "FAILED" }, age(sampled.saturating_sub(p.attempted_at))))));
+        if let Some(note) = &row.concern { text.push(Line::styled(format!("Review: {}", safe_text(note)), Style::default().fg(Color::Red))); }
+        if let Some(note) = &row.warning { text.push(Line::from(format!("Incomplete: {}", safe_text(note)))); }
+    } else { text.push(Line::from("No repository selected")); }
+    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }).scroll((app.scroll, 0)).block(Block::bordered().title(" Selected repository ")), area);
 }
 
-fn draw_help(frame: &mut Frame<'_>, area: Rect) {
-    let text = vec![
-        Line::from(Span::styled("dracon-sync repos · read-only live monitor", Style::default().add_modifier(Modifier::BOLD))),
-        Line::from(""),
-        Line::from("j / Down       select next repository"),
-        Line::from("k / Up         select previous repository"),
-        Line::from("Enter / d      expand or collapse details"),
-        Line::from("r              request refresh"),
-        Line::from("h / ?          show or hide this help"),
-        Line::from("q / Esc         quit without changing daemon or repositories"),
-        Line::from(""),
-        Line::from("Temporary queue states are shown separately from concerns; recent transitions remain visible below the list."),
-    ];
-    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }).block(Block::default().borders(Borders::ALL).title(" help ")), area);
-}
+const HELP: &str = "Read-only monitor · no key changes repositories or daemon state.\n\n↑/↓ or j/k  Select a repository\nEnter / d   Open or close selected details\nPgUp/PgDn   Scroll help or details\nr           Refresh now (one observation at a time)\n? / h       Toggle this legend\nEsc         Back; q or Ctrl-C quits\n\nA/B: local commits ahead/behind the tracked upstream; ?/? = unknown.\nQUEUED: observed admission wait, not a failed push. PENDING: work visible, no current queue evidence.\nWORKING/PUBLISHING: a fresh scheduler phase. BACKOFF: retrying later.\n!: current review item. UNKNOWN: inspection or scheduler evidence missing.\nPush: last observed result, not a verdict on the current tip.\nWorktree candidates are stat-based without filters; use --table for the detailed one-shot diagnosis.\nEvents are session observations, not a persistent audit log.\nUse repos --table or --json without a terminal.";
