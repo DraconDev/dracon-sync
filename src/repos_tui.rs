@@ -95,12 +95,13 @@ impl App {
             if let Some(push) = row.push.as_ref().filter(|p| before.push.as_ref() != Some(*p)) {
                 add(if push.succeeded { "PUBLISHED" } else { "PUSH FAILED" }, "daemon recorded a push attempt".into());
             }
-            if before.concern.is_some() && row.concern.is_none() && row.git.is_some() && row.state == State::Clean {
-                add("RESOLVED", "previous concern cleared; checkout up to date".into());
+            if (before.concern.is_some() || matches!(before.state, State::Queued | State::Retrying | State::Pending | State::Publishing))
+                && row.concern.is_none() && row.git.is_some() && row.state == State::Clean {
+                add("RESOLVED", "checkout is now up to date".into());
             } else if row.concern.is_some() && row.concern != before.concern {
                 add("REVIEW", "new current concern; see details".into());
             }
-            if row.state != before.state || row.phase != before.phase {
+            if row.state != before.state && matches!(row.state, State::Queued | State::Retrying | State::Blocked) {
                 add(row.state.label(), row.phase.into());
             }
         }
@@ -274,10 +275,11 @@ fn draw_list(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool) 
         ListItem::new(Line::from(vec![
             Span::styled(format!("{:<10} ", row.state.label()), Style::default().fg(row_color(row))),
             Span::raw(format!("{}  {:>7} {:>6}  ", if row.concern.is_some() { "!" } else { " " }, counts(row), time)),
+            Span::raw(format!("{:<4} ", match row.push.as_ref() { Some(p) if p.succeeded => "OK", Some(_) => "FAIL", None => "—" })),
             Span::raw(safe_text(&label)),
         ]))
     }).collect();
-    let block = Block::bordered().title(" Repositories  ·  A/B  ·  phase age ");
+    let block = Block::bordered().title(" Repositories · A/B · phase age · last push ");
     if items.is_empty() {
         frame.render_widget(Paragraph::new(if app.view.sampled == 0 { "Waiting for the first sample…" } else { "No repositories match" }).block(block), area);
     } else {
