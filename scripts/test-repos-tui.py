@@ -70,7 +70,7 @@ def main_smoke(child, key, wait_text, resize, raw):
     wait_text(b"Liverepositorymonitor")
     wait_text(b"fixture-repository")
     wait_text(b"agedspools")
-    wait_text(b"QUEUED")
+    wait_text(b"PAUSED")
     offset = len(raw)
     key(b"\r")
     wait_text(b"Selectedrepository", offset)
