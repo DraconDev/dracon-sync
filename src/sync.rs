@@ -218,19 +218,46 @@ pub(crate) enum SyncOutcome {
 /// repeatedly. Taking the max is also the conservative direction for
 /// the backstop gate (more unpushed commits = more reason to hold),
 /// and it is a no-op for every repo whose remotes are in step.
+fn remote_destination(repo: &Path, remote: &str) -> String {
+    let output = crate::policy::std_git_command()
+        .args(["remote", "get-url", "--push", remote])
+        .current_dir(repo)
+        .output();
+    output
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| remote.to_owned())
+}
+
 pub(crate) async fn count_ahead_commits(repo: &Path) -> Result<u64> {
     let branch = crate::git::current_branch(repo)
         .filter(|b| b != "HEAD")
         .unwrap_or_else(|| "main".to_string());
-    let mut candidates: Vec<String> = vec![format!("refs/remotes/origin/{}", branch)];
+    let mut candidates: Vec<(String, String)> = vec![(
+        "origin".to_owned(),
+        format!("refs/remotes/origin/{}", branch),
+    )];
     for mirror in ["github", "gitlab", "codeberg"] {
-        candidates.push(format!("refs/remotes/{}/{}", mirror, branch));
+        candidates.push((
+            mirror.to_owned(),
+            format!("refs/remotes/{}/{}", mirror, branch),
+        ));
         if branch != "main" {
-            candidates.push(format!("refs/remotes/{}/main", mirror));
+            candidates.push((
+                mirror.to_owned(),
+                format!("refs/remotes/{}/main", mirror),
+            ));
         }
     }
     let mut max_count: Option<u64> = None;
-    for candidate in &candidates {
+    let mut seen_destinations = HashSet::new();
+    for (remote, candidate) in &candidates {
+        let destination = remote_destination(repo, remote);
+        if !seen_destinations.insert(destination) {
+            continue;
+        }
         let exists = crate::policy::std_git_command()
             .args(["rev-parse", "--verify", "-q", candidate])
             .current_dir(repo)
@@ -12673,12 +12700,12 @@ auto_bump_versions = false
             mirror, head,
             "precondition: the mirror name must start stale"
         );
-        // The poison the daemon actually saw: one stale name makes the
-        // MAXIMUM count wrong even though the checkout is fully pushed.
+        // The two names target the same destination. A stale local alias
+        // must not inflate the count for an already-pushed destination.
         assert_eq!(
             count_ahead_commits(&repo).await.unwrap(),
-            1,
-            "precondition: a stale mirror name inflates the max count"
+            0,
+            "duplicate destination aliases must not inflate ahead count"
         );
 
         refresh_stale_upstream_ref(&repo).await;
