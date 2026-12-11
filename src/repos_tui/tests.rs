@@ -137,7 +137,7 @@ fn activity_expires_even_if_no_new_sample_arrives() {
 }
 
 #[test]
-fn monitor_is_full_width_black_table_with_visible_legend() {
+fn monitor_is_full_width_dark_teal_table_with_visible_legend() {
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 34)).unwrap();
     let mut app = App::default();
     app.apply(
@@ -167,14 +167,20 @@ fn monitor_is_full_width_black_table_with_visible_legend() {
     );
     assert!(text.contains("Legend"), "missing visible legend: {text}");
     assert!(text.contains("CLEAN"), "missing legend states: {text}");
-    assert_eq!(buffer.cell((0, 0)).expect("buffer cell").bg, Color::Black);
+    assert_eq!(buffer.cell((0, 0)).expect("buffer cell").bg, BG_DARK);
     assert_eq!(
         buffer
             .cell((buffer.area.width - 1, buffer.area.height - 1))
             .expect("buffer cell")
             .bg,
-        Color::Black
+        BG_DARK
     );
+    // Green is reserved for a completed action (a successful push);
+    // converged rows are neutral slate and in-flight work is teal.
+    let clean = row("/repo", State::Clean, "a", Some((95, true)));
+    assert_eq!(row_color(&clean, State::Clean), SLATE_CLEAN);
+    assert_eq!(row_color(&clean, State::Working), TEAL);
+    assert_eq!(push_cell(&clean, 100), ("OK 5s".into(), POSITIVE));
 }
 
 #[test]

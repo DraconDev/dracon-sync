@@ -58,7 +58,7 @@ def terminal(command, env, exercise):
         drain()
         assert termios.tcgetattr(slave) == before, "terminal attributes were not restored"
         assert b"\x1b[?1049h" in raw and b"\x1b[?1049l" in raw and b"\x1b[?25h" in raw
-        assert any(seq in raw for seq in (b"48;5;0", b"[40m", b";40m")), "monitor did not paint a black background"
+        assert b"48;2;9;15;19" in raw, "monitor did not paint the dark teal background"
     finally:
         if child is not None and child.poll() is None:
             child.kill()
@@ -168,7 +168,7 @@ def run(binary):
         assert b"fixture-repository" in table and b"\x1b[?1049h" not in table
         report = json.loads(subprocess.check_output([*command, "--json"], env=env, timeout=30))
         assert report["rows"] and all("repo" in row and "health" in row for row in report["rows"])
-        print("PASS: PTY full-width black table, legend, detail, refresh, help, resize, quit, SIGTERM, restoration, read-only fixture, non-TTY guidance, table, JSON")
+        print("PASS: PTY full-width dark teal table, legend, detail, refresh, help, resize, quit, SIGTERM, restoration, read-only fixture, non-TTY guidance, table, JSON")
 
 
 if __name__ == "__main__":

@@ -460,7 +460,7 @@ fn draw(frame: &mut Frame<'_>, app: &mut App, full_path: bool) {
                 .block(
                     Block::bordered()
                         .title(" Legend / help ")
-                        .style(screen_style()),
+                        .style(border_style()),
                 )
                 .style(screen_style())
                 .wrap(Wrap { trim: true })
@@ -475,7 +475,7 @@ fn draw(frame: &mut Frame<'_>, app: &mut App, full_path: bool) {
     draw_legend(frame, legend);
     frame.render_widget(
         Paragraph::new(" q quit  ↑↓ select  Enter details  r refresh  ? expanded legend ")
-            .style(colored_style(Color::Cyan)),
+            .style(colored_style(TEAL)),
         foot,
     );
 }
@@ -552,7 +552,7 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ""
     };
     let text = vec![
-        Line::from(vec![Span::styled(" dracon-sync ", colored_style(Color::Cyan).add_modifier(Modifier::BOLD)), Span::raw(format!("· {mode}{pause} · {} watched / {} shown · {} clean · {} pending · {} active · {} review · {} incomplete", f.inspected, app.shown.len(), count(State::Clean), count(State::Pending), count(State::Queued) + count(State::Working) + count(State::Publishing) + count(State::Retrying), rows().filter(|r| r.concern.is_some()).count(), f.incomplete))]),
+        Line::from(vec![Span::styled(" dracon-sync ", colored_style(TEAL).add_modifier(Modifier::BOLD)), Span::raw(format!("· {mode}{pause} · {} watched / {} shown · {} clean · {} pending · {} active · {} review · {} incomplete", f.inspected, app.shown.len(), count(State::Clean), count(State::Pending), count(State::Queued) + count(State::Working) + count(State::Publishing) + count(State::Retrying), rows().filter(|r| r.concern.is_some()).count(), f.incomplete))]),
         Line::from(format!(" memory {mem} | publication {publication} | aged spools {spool} | {} recorded push holds", f.stuck)),
         Line::from(format!(" {sample}{}", if app.refreshing { " · refreshing" } else { "" })),
     ];
@@ -563,7 +563,7 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .block(
                 Block::bordered()
                     .title(" Live repository monitor ")
-                    .style(screen_style()),
+                    .style(border_style()),
             ),
         area,
     );
@@ -622,11 +622,7 @@ fn push_cell(row: &Row, now: u64) -> (String, Color) {
                 if push.succeeded { "OK" } else { "FAIL" },
                 compact_age(now.saturating_sub(push.attempted_at))
             ),
-            if push.succeeded {
-                POSITIVE
-            } else {
-                RED_SEM
-            },
+            if push.succeeded { POSITIVE } else { RED_SEM },
         ),
         None => ("— unknown".into(), GRAY_DIM),
     }
@@ -847,17 +843,17 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
     let headers: Vec<Cell> = cols.iter().map(|col| Cell::from(col.header())).collect();
     let widths: Vec<Constraint> = cols.iter().map(|col| col.constraint()).collect();
     let header = TableRow::new(headers)
-        .style(colored_style(Color::Cyan).add_modifier(Modifier::BOLD))
+        .style(colored_style(TEAL).add_modifier(Modifier::BOLD))
         .height(1);
 
     let change_cell = |value: Option<usize>| match value {
-        None => Cell::from("?").style(colored_style(Color::Gray)),
-        Some(0) => Cell::from("—").style(colored_style(Color::Gray)),
+        None => Cell::from("?").style(colored_style(GRAY_DIM)),
+        Some(0) => Cell::from("—").style(colored_style(GRAY_DIM)),
         Some(n) => Cell::from(n.to_string()).style(screen_style()),
     };
     let pulse_cell = |value: Option<usize>| match value {
-        None => Cell::from("?").style(colored_style(Color::Gray)),
-        Some(0) => Cell::from("0").style(colored_style(Color::Gray)),
+        None => Cell::from("?").style(colored_style(GRAY_DIM)),
+        Some(0) => Cell::from("0").style(colored_style(GRAY_DIM)),
         Some(n) => Cell::from(n.to_string()).style(screen_style()),
     };
 
@@ -870,7 +866,7 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
             let (state, _, _) = row.activity_at(current);
             let state_color = row_color(row, state);
             let repository_style = if row.concern.is_some() {
-                colored_style(Color::Red).add_modifier(Modifier::BOLD)
+                colored_style(RED_SEM).add_modifier(Modifier::BOLD)
             } else {
                 screen_style()
             };
@@ -893,7 +889,7 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
                         let (text, color) = push_cell(row, now);
                         Cell::from(text).style(colored_style(color))
                     }
-                    Col::Owner => Cell::from(owner_cell(row)).style(screen_style()),
+                    Col::Owner => Cell::from(owner_cell(row)).style(colored_style(TEAL)),
                     Col::Commits1h => pulse_cell(git.map(|g| g.commits[0])),
                     Col::Commits6h => pulse_cell(git.map(|g| g.commits[1])),
                     Col::Commits24h => pulse_cell(git.map(|g| g.commits[2])),
@@ -907,9 +903,9 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
                         });
                         match author {
                             Some(author) => {
-                                Cell::from(safe_text(author)).style(colored_style(Color::Gray))
+                                Cell::from(safe_text(author)).style(colored_style(GRAY_DIM))
                             }
-                            None => Cell::from("—").style(colored_style(Color::Gray)),
+                            None => Cell::from("—").style(colored_style(GRAY_DIM)),
                         }
                     }
                 })
@@ -920,7 +916,7 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
 
     let block = Block::bordered()
         .title(" Repositories ")
-        .style(screen_style());
+        .style(border_style());
     if rows.is_empty() {
         frame.render_widget(
             Paragraph::new(if app.view.sampled == 0 {
@@ -941,8 +937,8 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
                 .column_spacing(1)
                 .row_highlight_style(
                     Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::White)
+                        .fg(BG_DARK)
+                        .bg(TEAL)
                         .add_modifier(Modifier::BOLD),
                 )
                 .highlight_symbol("› "),
@@ -956,29 +952,29 @@ fn draw_legend(frame: &mut Frame<'_>, area: Rect) {
     if area.height == 0 {
         return;
     }
-    let dim = colored_style(Color::Gray);
+    let dim = colored_style(GRAY_DIM);
     let spans = vec![
-        Span::styled("CLEAN ", colored_style(Color::Green)),
+        Span::styled("CLEAN ", colored_style(SLATE_CLEAN)),
         Span::styled("aligned · ", dim),
-        Span::styled("QUEUED ", colored_style(Color::Yellow)),
+        Span::styled("QUEUED ", colored_style(AMBER)),
         Span::styled("waiting · ", dim),
-        Span::styled("WORKING/PUBLISHING ", colored_style(Color::Cyan)),
+        Span::styled("WORKING/PUBLISHING ", colored_style(TEAL)),
         Span::styled("active · ", dim),
-        Span::styled("BACKOFF ", colored_style(Color::Yellow)),
+        Span::styled("BACKOFF ", colored_style(ORANGE)),
         Span::styled("retry · ", dim),
-        Span::styled("BLOCKED ", colored_style(Color::Red)),
+        Span::styled("BLOCKED ", colored_style(RED_SEM)),
         Span::styled("held · ", dim),
-        Span::styled("PAUSED ", colored_style(Color::Yellow)),
+        Span::styled("PAUSED ", colored_style(VIOLET)),
         Span::styled("paused · ", dim),
-        Span::styled("UNKNOWN ", colored_style(Color::Gray)),
+        Span::styled("UNKNOWN ", colored_style(GRAY_DIM)),
         Span::styled("no fresh evidence · ", dim),
-        Span::styled("! ", colored_style(Color::Red).add_modifier(Modifier::BOLD)),
+        Span::styled("! ", colored_style(RED_SEM).add_modifier(Modifier::BOLD)),
         Span::styled("review · ", dim),
         Span::styled("Updated ", screen_style()),
         Span::styled("last-commit age · ", dim),
         Span::styled("Push ", screen_style()),
         Span::styled("last recorded result + age · ", dim),
-        Span::styled("— ", colored_style(Color::Gray)),
+        Span::styled("— ", colored_style(GRAY_DIM)),
         Span::styled("none", dim),
     ];
     let paragraph = Paragraph::new(Line::from(spans))
@@ -986,7 +982,7 @@ fn draw_legend(frame: &mut Frame<'_>, area: Rect) {
         .wrap(Wrap { trim: true });
     if area.height >= 3 {
         frame.render_widget(
-            paragraph.block(Block::bordered().title(" Legend ").style(screen_style())),
+            paragraph.block(Block::bordered().title(" Legend ").style(border_style())),
             area,
         );
     } else {
@@ -1078,7 +1074,7 @@ fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
         if let Some(note) = &row.concern {
             text.push(Line::styled(
                 format!("Review: {}", safe_text(note)),
-                colored_style(Color::Red),
+                colored_style(RED_SEM),
             ));
         }
         if let Some(note) = &row.warning {
@@ -1095,7 +1091,7 @@ fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .block(
                 Block::bordered()
                     .title(" Selected repository ")
-                    .style(screen_style()),
+                    .style(border_style()),
             ),
         area,
     );
