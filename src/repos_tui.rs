@@ -57,7 +57,7 @@ const ORANGE: Color = Color::Rgb(251, 146, 60);
 const RED_SEM: Color = Color::Rgb(248, 113, 113);
 const VIOLET: Color = Color::Rgb(167, 139, 250);
 const SLATE_CLEAN: Color = Color::Rgb(148, 163, 184);
-const GRAY_DIM: Color = Color::Rgb(100, 116, 139);
+const GRAY_DIM: Color = Color::Rgb(131, 151, 170);
 
 fn screen_style() -> Style {
     Style::default().fg(FG_SOFT).bg(BG_DARK)
@@ -109,6 +109,7 @@ struct App {
     table: TableState,
     panel: Panel,
     scroll: u16,
+    page_rows: usize,
     events: VecDeque<ObservedEvent>,
     last_error: Option<String>,
     refreshing: bool,
@@ -301,6 +302,16 @@ impl App {
                 self.scroll = 0;
             }
             KeyCode::Char('r') => self.refresh_requested = true,
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End if self.panel == Panel::Monitor => {
+                let step = self.page_rows.max(1);
+                let last = self.shown.len().saturating_sub(1);
+                self.select(self.table.selected().map(|i| match key.code {
+                    KeyCode::Home => 0,
+                    KeyCode::End => last,
+                    KeyCode::PageUp => i.saturating_sub(step),
+                    _ => i.saturating_add(step).min(last),
+                }));
+            }
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(5),
             KeyCode::PageDown if self.panel != Panel::Monitor => {
                 self.scroll = self.scroll.saturating_add(5).min(80)
@@ -474,7 +485,7 @@ fn draw(frame: &mut Frame<'_>, app: &mut App, full_path: bool) {
     }
     draw_legend(frame, legend);
     frame.render_widget(
-        Paragraph::new(" q quit  ↑↓ select  Enter details  r refresh  ? expanded legend ")
+        Paragraph::new(" q quit  ↑↓ select  Enter details  r refresh  ? help  PgUp/PgDn page ")
             .style(colored_style(TEAL)),
         foot,
     );
@@ -781,13 +792,12 @@ impl Col {
         match self {
             Self::Index => Constraint::Length(4),
             Self::Status => Constraint::Length(11),
-            Self::Repository => Constraint::Min(18),
-            Self::Modified => Constraint::Length(9),
-            Self::Staged => Constraint::Length(8),
-            Self::Untracked => Constraint::Length(10),
-            Self::Excluded => Constraint::Length(10),
-            Self::AheadBehind => Constraint::Length(13),
-            Self::Updated => Constraint::Length(9),
+            Self::Repository => Constraint::Min(27),
+            Self::Modified | Self::Excluded => Constraint::Length(8),
+            Self::Staged => Constraint::Length(6),
+            Self::Untracked => Constraint::Length(9),
+            Self::AheadBehind => Constraint::Length(12),
+            Self::Updated => Constraint::Length(7),
             Self::Push => Constraint::Length(12),
             Self::Owner => Constraint::Length(16),
             Self::Commits1h | Self::Commits6h => Constraint::Length(5),
@@ -840,22 +850,29 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
     let now = crate::policy::timestamp_secs();
     let current = app.view.scheduler_current(now);
     let cols = table_columns(area.width);
-    let headers: Vec<Cell> = cols.iter().map(|col| Cell::from(col.header())).collect();
+    app.page_rows = usize::from(area.height.saturating_sub(3));
+    let headers: Vec<Cell> = cols.iter().map(|col| {
+        let line = Line::from(col.header());
+        Cell::from(match col {
+            Col::Modified | Col::Staged | Col::Untracked | Col::Excluded | Col::Commits1h | Col::Commits6h | Col::Commits24h => line.right_aligned(),
+            _ => line,
+        })
+    }).collect();
     let widths: Vec<Constraint> = cols.iter().map(|col| col.constraint()).collect();
     let header = TableRow::new(headers)
         .style(colored_style(TEAL).add_modifier(Modifier::BOLD))
         .height(1);
 
-    let change_cell = |value: Option<usize>| match value {
-        None => Cell::from("?").style(colored_style(GRAY_DIM)),
-        Some(0) => Cell::from("—").style(colored_style(GRAY_DIM)),
-        Some(n) => Cell::from(n.to_string()).style(screen_style()),
+    let number = |value: Option<usize>, zero: &str| {
+        let (text, color) = match value {
+            None => ("?".to_owned(), GRAY_DIM),
+            Some(0) => (zero.to_owned(), GRAY_DIM),
+            Some(n) => (n.to_string(), FG_SOFT),
+        };
+        Cell::from(Line::from(text).right_aligned()).style(colored_style(color))
     };
-    let pulse_cell = |value: Option<usize>| match value {
-        None => Cell::from("?").style(colored_style(GRAY_DIM)),
-        Some(0) => Cell::from("0").style(colored_style(GRAY_DIM)),
-        Some(n) => Cell::from(n.to_string()).style(screen_style()),
-    };
+    let change_cell = |value| number(value, "—");
+    let pulse_cell = |value| number(value, "0");
 
     let rows: Vec<TableRow> = app
         .shown
@@ -887,7 +904,11 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
                     Col::Updated => Cell::from(updated_age(row, now)).style(screen_style()),
                     Col::Push => {
                         let (text, color) = push_cell(row, now);
-                        Cell::from(text).style(colored_style(color))
+                        if let Some((result, age)) = text.split_once(' ').filter(|_| row.push.is_some()) {
+                            Cell::from(Line::from(vec![Span::styled(result.to_owned(), colored_style(color)), Span::styled(format!(" {age}"), colored_style(SLATE_CLEAN))]))
+                        } else {
+                            Cell::from(text).style(colored_style(color))
+                        }
                     }
                     Col::Owner => Cell::from(owner_cell(row)).style(colored_style(TEAL)),
                     Col::Commits1h => pulse_cell(git.map(|g| g.commits[0])),
@@ -937,8 +958,7 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
                 .column_spacing(1)
                 .row_highlight_style(
                     Style::default()
-                        .fg(BG_DARK)
-                        .bg(TEAL)
+                        .bg(Color::Rgb(15, 48, 53))
                         .add_modifier(Modifier::BOLD),
                 )
                 .highlight_symbol("› "),
@@ -1097,4 +1117,4 @@ fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
     );
 }
 
-const HELP: &str = "Read-only monitor · no key changes repositories or daemon state.\n\n↑/↓ or j/k  Select a repository\nEnter / d   Open or close full-screen selected details\nPgUp/PgDn   Scroll help or details\nr           Refresh now (one observation at a time)\n? / h       Toggle this expanded legend (a short legend is always shown)\nEsc         Back; q or Ctrl-C quits\n\nAhead/Behind: local commits ahead of / behind the tracked upstream (left/right of the slash); ?/? = unknown.\nUpdated: age of the HEAD commit; the default order is newest Updated first (the print report's order).\nQUEUED: observed admission wait, not a failed push. PENDING: work visible, no current queue evidence.\nWORKING/PUBLISHING: a fresh scheduler phase. BACKOFF: retrying later. BLOCKED: held by scheduler evidence. PAUSED: daemon paused.\n!: current review item. UNKNOWN: inspection or scheduler evidence missing.\nPush: last observed result and how long ago it happened, not a verdict on the current tip.\nModified counts are stat-based without filters; use --table for the detailed one-shot diagnosis.\nEvents are session observations, not a persistent audit log.\nUse repos --table or --json without a terminal.";
+const HELP: &str = "Read-only monitor · no key changes repositories or daemon state.\n\n↑/↓ or j/k  Select a repository\nEnter / d   Open or close full-screen selected details\nPgUp/PgDn   Page through repositories or scroll help/details\nHome / End  Select first / last repository\nr           Refresh now (one observation at a time)\n? / h       Toggle this expanded legend (a short legend is always shown)\nEsc         Back; q or Ctrl-C quits\n\nAhead/Behind: local commits ahead of / behind the tracked upstream (left/right of the slash); ?/? = unknown.\nUpdated: age of the HEAD commit; the default order is newest Updated first (the print report's order).\nQUEUED: observed admission wait, not a failed push. PENDING: work visible, no current queue evidence.\nWORKING/PUBLISHING: a fresh scheduler phase. BACKOFF: retrying later. BLOCKED: held by scheduler evidence. PAUSED: daemon paused.\n!: current review item. UNKNOWN: inspection or scheduler evidence missing.\nPush: last observed result and how long ago it happened, not a verdict on the current tip.\nModified counts are stat-based without filters; use --table for the detailed one-shot diagnosis.\nEvents are session observations, not a persistent audit log.\nUse repos --table or --json without a terminal.";
