@@ -853,10 +853,13 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
     let current = app.view.scheduler_current(now);
     let cols = table_columns(area.width);
     app.page_rows = usize::from(area.height.saturating_sub(3));
-    let headers: Vec<Cell> = cols
-        .iter()
-        .map(|col| Cell::from(col.header()))
-        .collect();
+    let headers: Vec<Cell> = cols.iter().map(|col| {
+        let line = Line::from(col.header());
+        Cell::from(match col {
+            Col::Modified | Col::Staged | Col::Untracked | Col::Excluded | Col::Commits1h | Col::Commits6h | Col::Commits24h => line.right_aligned(),
+            _ => line,
+        })
+    }).collect();
     let widths: Vec<Constraint> = cols.iter().map(|col| col.constraint()).collect();
     let header = TableRow::new(headers)
         .style(colored_style(TEAL).add_modifier(Modifier::BOLD))
@@ -868,7 +871,7 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
             Some(0) => (zero.to_owned(), GRAY_DIM),
             Some(n) => (n.to_string(), FG_SOFT),
         };
-        Cell::from(text).style(colored_style(color))
+        Cell::from(Line::from(text).right_aligned()).style(colored_style(color))
     };
     let change_cell = |value| number(value, "—");
     let pulse_cell = |value| number(value, "0");
