@@ -712,21 +712,32 @@ fn discover(opts: &Options) -> Result<(Vec<PathBuf>, u64)> {
     Ok((repos, spool_floor))
 }
 
-pub(super) async fn inventory(opts: Options) -> Result<(usize, u64)> {
+#[derive(Default)]
+pub(super) struct Inventory {
+    pub total: (usize, u64),
+    pub by_repo: std::collections::HashMap<PathBuf, (usize, u64)>,
+}
+
+pub(super) async fn inventory(opts: Options) -> Result<Inventory> {
     let (repos, floor) = discover(&opts)?;
-    let mut total = (0usize, 0u64);
-    let mut seen = std::collections::HashSet::new();
+    let mut inventory = Inventory::default();
+    let mut seen = std::collections::HashMap::new();
     for repo in repos {
         let gitdir =
             crate::git::path_gitdir(&repo).context("cannot resolve watched Git directory")?;
-        if seen.insert(gitdir.clone()) {
-            let (dirs, bytes) = crate::git::monitor_spool_inventory(&gitdir, floor)?;
-            total.0 = total.0.saturating_add(dirs);
-            total.1 = total.1.saturating_add(bytes);
-        }
+        let stat = match seen.entry(gitdir) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let (dirs, bytes) = crate::git::monitor_spool_inventory(e.key(), floor)?;
+                inventory.total.0 = inventory.total.0.saturating_add(dirs);
+                inventory.total.1 = inventory.total.1.saturating_add(bytes);
+                *e.insert((dirs, bytes))
+            }
+        };
+        inventory.by_repo.insert(repo, stat);
         tokio::task::yield_now().await;
     }
-    Ok(total)
+    Ok(inventory)
 }
 
 pub(super) fn sort_rows(rows: &mut [Row], sort: &str) {
