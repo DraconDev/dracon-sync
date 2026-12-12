@@ -636,7 +636,18 @@ fn push_cell(row: &Row, now: u64) -> (String, Color) {
                 if push.succeeded { "OK" } else { "FAIL" },
                 compact_age(now.saturating_sub(push.attempted_at))
             ),
-            if !push.succeeded { RED_SEM } else if row.git.as_ref().and_then(|g| g.delta).is_some_and(|(ahead, _)| ahead > 0) { GRAY_DIM } else { POSITIVE },
+            if !push.succeeded {
+                RED_SEM
+            } else if row
+                .git
+                .as_ref()
+                .and_then(|g| g.delta)
+                .is_some_and(|(ahead, _)| ahead > 0)
+            {
+                GRAY_DIM
+            } else {
+                POSITIVE
+            },
         ),
         None => ("— unknown".into(), GRAY_DIM),
     }
@@ -1049,8 +1060,15 @@ fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
             "Updated: {} ago (last commit)",
             updated_age(row, now)
         )));
-        let usage = app.spool.as_ref().filter(|_| !app.spool_error).and_then(|(inventory, _)| inventory.by_repo.get(&row.path));
-        text.push(Line::from(usage.map_or_else(|| "Aged spools: unknown".to_owned(), |(dirs, bytes)| format!("Aged spools: {dirs} / {}", crate::git::human_bytes(*bytes)))));
+        let usage = app
+            .spool
+            .as_ref()
+            .filter(|_| !app.spool_error)
+            .and_then(|(inventory, _)| inventory.by_repo.get(&row.path));
+        text.push(Line::from(usage.map_or_else(
+            || "Aged spools: unknown".to_owned(),
+            |(dirs, bytes)| format!("Aged spools: {dirs} / {}", crate::git::human_bytes(*bytes)),
+        )));
         if let Some(g) = &row.git {
             text.push(Line::from(format!(
                 "Branch {} → {} · Ahead/Behind {}",
