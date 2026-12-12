@@ -959,3 +959,25 @@ pub(super) async fn collect(opts: Options) -> Result<Snapshot> {
         pause_requested,
     })
 }
+
+#[test]
+fn cold_index_comparison_keeps_real_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = git2::Repository::init(tmp.path()).unwrap();
+    let path = Path::new("file");
+    let full = tmp.path().join(path);
+    std::fs::write(&full, "old").unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(path).unwrap();
+    let mut budget = 6;
+    assert_eq!(
+        matches_index(tmp.path(), path, &index, &mut budget),
+        Some(true)
+    );
+    std::fs::write(&full, "new").unwrap();
+    assert_eq!(
+        matches_index(tmp.path(), path, &index, &mut budget),
+        Some(false)
+    );
+    assert_eq!(matches_index(tmp.path(), path, &index, &mut budget), None);
+}

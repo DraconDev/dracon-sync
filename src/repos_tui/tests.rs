@@ -243,3 +243,16 @@ fn monitor_handles_narrow_loading_and_expanded_detail_layouts() {
         }
     }
 }
+
+#[test]
+fn historical_success_is_neutral_for_ahead_dirty_and_unknown_rows() {
+    let mut r = row("/repo", State::Working, "a", Some((95, true)));
+    assert_eq!(push_cell(&r, 100), ("PAST 5s".into(), GRAY_DIM));
+    r.git.as_mut().unwrap().delta = Some((0, 0));
+    r.git.as_mut().unwrap().modified = 1;
+    assert_eq!(push_cell(&r, 100).1, GRAY_DIM);
+    r.git = None;
+    assert_eq!(push_cell(&r, 100).1, GRAY_DIM);
+    r.push.as_mut().unwrap().succeeded = false;
+    assert_eq!(push_cell(&r, 100).1, RED_SEM);
+}

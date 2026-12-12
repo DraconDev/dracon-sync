@@ -192,6 +192,7 @@ fn collect_ready_classifications(
 }
 
 struct ProbeOwner {
+    status_extension: Duration,
     abort: tokio::task::AbortHandle,
     cancelling: bool,
 }
@@ -200,6 +201,7 @@ impl From<tokio::task::AbortHandle> for ProbeOwner {
     fn from(abort: tokio::task::AbortHandle) -> Self {
         Self {
             abort,
+            status_extension: Duration::ZERO,
             cancelling: false,
         }
     }
@@ -419,9 +421,9 @@ fn abort_wedged_status_inspection(
         return false;
     }
     let wedged = !aborts.contains_key(repo)
-        || spawned_at
-            .get(repo)
-            .is_some_and(|spawned| status_inspection_wedged(*spawned, now));
+        || spawned_at.get(repo).is_some_and(|spawned| {
+            status_inspection_wedged(*spawned + aborts[repo].status_extension, now)
+        });
     if !wedged {
         return false;
     }
@@ -555,13 +557,13 @@ pub(crate) async fn inspect_worktree_status(
     repo: &Path,
     watched: &BTreeSet<PathBuf>,
 ) -> Result<StatusSnapshot> {
-    inspect_status_snapshot(repo, watched, false).await
+    inspect_status_snapshot(repo, watched, None).await
 }
 
 async fn inspect_status_snapshot(
     repo: &Path,
     watched: &BTreeSet<PathBuf>,
-    refresh_cache: bool,
+    scheduler_budget: Option<Duration>,
 ) -> Result<StatusSnapshot> {
     use dracon_git::types::{DiffFile, FileStatus};
 
@@ -569,9 +571,9 @@ async fn inspect_status_snapshot(
     let mut complete = true;
     let status = crate::git::inspect_status_with_entries(
         repo,
-        crate::git::STATUS_INSPECTION_BUDGET,
+        scheduler_budget.unwrap_or(crate::git::STATUS_INSPECTION_BUDGET),
         watched,
-        refresh_cache,
+        scheduler_budget.is_some(),
         |x, y, submodule_dirt, path| {
             if submodule_dirt || y == b'.' {
                 return;
@@ -2678,6 +2680,38 @@ mod tests {
             .expect("git remote add")
             .success());
         repo
+    }
+
+    #[tokio::test]
+    async fn scheduler_refreshes_cold_entries_without_changing_staged_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = init_publish_upstream_repo(&tmp);
+        let git = |args: &[&str]| {
+            let out = crate::git::git_cmd()
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            out.stdout
+        };
+        std::fs::write(repo.join("staged"), "intent").unwrap();
+        git(&["add", "staged"]);
+        let tree = git(&["write-tree"]);
+        git(&["read-tree", "--empty"]);
+        git(&["read-tree", std::str::from_utf8(&tree).unwrap().trim()]);
+        let identities = git(&["ls-files", "--stage"]);
+        let cold = git(&["diff-files", "--name-only"]);
+        assert!(!cold.is_empty());
+        inspect_worktree_status(&repo, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert_eq!(git(&["diff-files", "--name-only"]), cold);
+        inspect_status_snapshot(&repo, &BTreeSet::new(), Some(Duration::from_secs(10)))
+            .await
+            .unwrap();
+        assert!(git(&["diff-files", "--name-only"]).is_empty());
+        assert_eq!(git(&["ls-files", "--stage"]), identities);
     }
 
     #[tokio::test]
@@ -8243,6 +8277,10 @@ pub(crate) async fn run_daemon(
     let mut status_pending: HashSet<PathBuf> = HashSet::new();
     let mut status_spawned_at: HashMap<PathBuf, Instant> = HashMap::new();
     // Failed inspectors must yield the global slots to other repositories.
+    // A cold filtered index may need one longer cache-warming pass.
+    // Keep the normal timeout for other repos and the original freshness
+    // cutoff: a long success warms Git, then a fresh probe admits work.
+    let mut cold_retries = HashSet::new();
     let mut status_retry_after: HashMap<PathBuf, Instant> = HashMap::new();
     // ADDED 2026-09-20 (v0.113.85): abort handles for wedged status /
     // classification tasks. Dropping a reservation without aborting
@@ -8452,6 +8490,7 @@ pub(crate) async fn run_daemon(
                 &repo,
                 sweep_now,
             ) {
+                cold_retries.insert(repo.clone());
                 status_retry_after.insert(repo.clone(), sweep_now + STATUS_RETRY_COOLDOWN);
                 eprintln!(
                     "⚠️ {} status recovery requested; waiting for owned join",
@@ -9608,11 +9647,11 @@ pub(crate) async fn run_daemon(
                 &repo,
                 now,
             ) {
+                cold_retries.insert(repo.clone());
                 status_retry_after.insert(repo.clone(), now + STATUS_RETRY_COOLDOWN);
                 eprintln!(
-                    "⚠️ {} status inspection wedged over {}s without result — aborted, retrying after cooldown",
-                    repo.display(),
-                    STATUS_TASK_TIMEOUT_SECS
+                    "⚠️ {} status inspection exceeded its deadline — aborted, retrying after cooldown",
+                    repo.display()
                 );
             }
             status_retry_after.retain(|_, until| now < *until);
@@ -9630,15 +9669,24 @@ pub(crate) async fn run_daemon(
                 status_spawned_at.insert(repo.clone(), now);
                 probe_admitted.insert(repo.clone(), now);
                 let status_coverage = Arc::clone(&status_coverage);
+                let extension = if cold_retries.remove(&repo) {
+                    Duration::from_secs(780)
+                } else {
+                    Duration::ZERO
+                };
+                let budget = crate::git::STATUS_INSPECTION_BUDGET + extension;
                 let status_handle = tokio::spawn(async move {
                     let outcome =
-                        inspect_status_snapshot(&repo_for_status, &status_coverage, true).await;
+                        inspect_status_snapshot(&repo_for_status, &status_coverage, Some(budget))
+                            .await;
                     (repo_for_status, outcome)
                 });
                 // v0.113.85: retain the abort handle so the wedge
                 // sweep above can kill a hung inspection (pruned at
                 // the pulse boundary once the reservation clears).
-                status_abort_handles.insert(repo.clone(), status_handle.abort_handle().into());
+                let mut owner = ProbeOwner::from(status_handle.abort_handle());
+                owner.status_extension = extension;
+                status_abort_handles.insert(repo.clone(), owner);
                 status_jobs.push(status_handle);
             }
             collect_ready_status(
@@ -9692,6 +9740,9 @@ pub(crate) async fn run_daemon(
                     continue;
                 }
                 Err(e) => {
+                    if e.downcast_ref::<tokio::time::error::Elapsed>().is_some() {
+                        cold_retries.insert(repo.clone());
+                    }
                     status_retry_after.insert(repo.clone(), now + STATUS_RETRY_COOLDOWN);
                     dispatch_holds
                         .insert(repo.clone(), ("status-failed (retry cooldown)".into(), now));
