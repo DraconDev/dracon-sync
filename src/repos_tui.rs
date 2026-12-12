@@ -114,7 +114,7 @@ struct App {
     last_error: Option<String>,
     refreshing: bool,
     refresh_requested: bool,
-    spool: Option<((usize, u64), Instant)>,
+    spool: Option<(model::Inventory, Instant)>,
     spool_error: bool,
     seen_pushes: HashMap<PathBuf, crate::daemon::push_history::Observation>,
 }
@@ -375,7 +375,7 @@ async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     opts: &Options,
     observation: &mut Observer<Snapshot>,
-    inventory: &mut Observer<(usize, u64)>,
+    inventory: &mut Observer<model::Inventory>,
 ) -> Result<()> {
     let mut app = App::default();
     let mut poll = tokio::time::interval(POLL);
@@ -521,9 +521,10 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let spool = if app.spool_error {
         "unavailable".into()
     } else {
-        app.spool.map_or_else(
+        app.spool.as_ref().map_or_else(
             || "unknown".into(),
-            |((dirs, bytes), at)| {
+            |(inventory, at)| {
+                let (dirs, bytes) = inventory.total;
                 format!(
                     "{dirs} / {}{} ({})",
                     crate::git::human_bytes(bytes),
@@ -635,7 +636,7 @@ fn push_cell(row: &Row, now: u64) -> (String, Color) {
                 if push.succeeded { "OK" } else { "FAIL" },
                 compact_age(now.saturating_sub(push.attempted_at))
             ),
-            if push.succeeded { POSITIVE } else { RED_SEM },
+            if !push.succeeded { RED_SEM } else if row.git.as_ref().and_then(|g| g.delta).is_some_and(|(ahead, _)| ahead > 0) { GRAY_DIM } else { POSITIVE },
         ),
         None => ("— unknown".into(), GRAY_DIM),
     }
@@ -1048,6 +1049,8 @@ fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
             "Updated: {} ago (last commit)",
             updated_age(row, now)
         )));
+        let usage = app.spool.as_ref().filter(|_| !app.spool_error).and_then(|(inventory, _)| inventory.by_repo.get(&row.path));
+        text.push(Line::from(usage.map_or_else(|| "Aged spools: unknown".to_owned(), |(dirs, bytes)| format!("Aged spools: {dirs} / {}", crate::git::human_bytes(*bytes)))));
         if let Some(g) = &row.git {
             text.push(Line::from(format!(
                 "Branch {} → {} · Ahead/Behind {}",
