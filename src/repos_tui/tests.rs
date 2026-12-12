@@ -269,7 +269,7 @@ fn stale_queue_evidence_returns_to_pending() {
         eligible: true,
         ..Default::default()
     };
-    let (state, phase, age) = model::activity(&git, Some(&evidence), "running", false);
+    let (state, phase, age) = model::activity(git.as_ref(), Some(&evidence), "running", false);
     assert_eq!(state, State::Pending);
     assert_eq!(phase, "dispatch queue evidence stale");
     assert_eq!(age, None);
