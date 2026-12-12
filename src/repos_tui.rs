@@ -302,7 +302,9 @@ impl App {
                 self.scroll = 0;
             }
             KeyCode::Char('r') => self.refresh_requested = true,
-            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End if self.panel == Panel::Monitor => {
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End
+                if self.panel == Panel::Monitor =>
+            {
                 let step = self.page_rows.max(1);
                 let last = self.shown.len().saturating_sub(1);
                 self.select(self.table.selected().map(|i| match key.code {
@@ -851,13 +853,22 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
     let current = app.view.scheduler_current(now);
     let cols = table_columns(area.width);
     app.page_rows = usize::from(area.height.saturating_sub(3));
-    let headers: Vec<Cell> = cols.iter().map(|col| {
-        let cell = Cell::from(col.header());
-        match col {
-            Col::Modified | Col::Staged | Col::Untracked | Col::Excluded | Col::Commits1h | Col::Commits6h | Col::Commits24h => cell.alignment(Alignment::Right),
-            _ => cell,
-        }
-    }).collect();
+    let headers: Vec<Cell> = cols
+        .iter()
+        .map(|col| {
+            let cell = Cell::from(col.header());
+            match col {
+                Col::Modified
+                | Col::Staged
+                | Col::Untracked
+                | Col::Excluded
+                | Col::Commits1h
+                | Col::Commits6h
+                | Col::Commits24h => cell.alignment(Alignment::Right),
+                _ => cell,
+            }
+        })
+        .collect();
     let widths: Vec<Constraint> = cols.iter().map(|col| col.constraint()).collect();
     let header = TableRow::new(headers)
         .style(colored_style(TEAL).add_modifier(Modifier::BOLD))
@@ -869,7 +880,9 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
             Some(0) => (zero.to_owned(), GRAY_DIM),
             Some(n) => (n.to_string(), FG_SOFT),
         };
-        Cell::from(text).style(colored_style(color)).alignment(Alignment::Right)
+        Cell::from(text)
+            .style(colored_style(color))
+            .alignment(Alignment::Right)
     };
     let change_cell = |value| number(value, "—");
     let pulse_cell = |value| number(value, "0");
@@ -904,8 +917,13 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
                     Col::Updated => Cell::from(updated_age(row, now)).style(screen_style()),
                     Col::Push => {
                         let (text, color) = push_cell(row, now);
-                        if let Some((result, age)) = text.split_once(' ').filter(|_| row.push.is_some()) {
-                            Cell::from(Line::from(vec![Span::styled(result.to_owned(), colored_style(color)), Span::styled(format!(" {age}"), colored_style(SLATE_CLEAN))]))
+                        if let Some((result, age)) =
+                            text.split_once(' ').filter(|_| row.push.is_some())
+                        {
+                            Cell::from(Line::from(vec![
+                                Span::styled(result.to_owned(), colored_style(color)),
+                                Span::styled(format!(" {age}"), colored_style(SLATE_CLEAN)),
+                            ]))
                         } else {
                             Cell::from(text).style(colored_style(color))
                         }
