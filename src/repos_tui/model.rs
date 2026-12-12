@@ -309,6 +309,46 @@ fn capture_index(path: &Path) -> Result<tempfile::TempDir> {
     Ok(scratch)
 }
 
+// Cold index entries and timestamp-only edits appear in diff-files.
+// Eliminate byte-identical regular files without filters or index writes.
+// Keep uncertain paths in the count, including mode changes and conflicts.
+fn matches_index(repo: &Path, rel: &Path, index: &git2::Index, budget: &mut u64) -> Option<bool> {
+    let entry = index.get_path(rel, 0)?;
+    if !matches!(entry.mode, 0o100644 | 0o100755) || rel.to_str()?.contains('�') {
+        return None;
+    }
+    let path = repo.join(rel);
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > (*budget).min(4 * 1024 * 1024) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o100 != entry.mode & 0o100 {
+            return None;
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    *budget -= meta.len();
+    let mut data = Vec::new();
+    file.take(meta.len() + 1).read_to_end(&mut data).ok()?;
+    Some(
+        data.len() as u64 == meta.len()
+            && git2::Oid::hash_object(git2::ObjectType::Blob, &data).ok()? == entry.id,
+    )
+}
+
 async fn inspect(repo: &Path, policy: &crate::policy::SyncPolicy) -> Result<GitObservation> {
     let source_index = checkout_index(repo).await?;
     let scratch = capture_index(&source_index)?;
@@ -362,6 +402,10 @@ async fn inspect(repo: &Path, policy: &crate::policy::SyncPolicy) -> Result<GitO
     let auto_excludes = crate::policy::effective_auto_commit_excludes(policy, &repo_override);
     let mut excluded_paths = std::collections::HashSet::new();
     let mut modified = 0usize;
+    let mut budget = 16 * 1024 * 1024;
+    let comparison = (!modified_paths.is_empty())
+        .then(|| git2::Index::open(&index))
+        .transpose()?;
     for rel in &modified_paths {
         let full = repo.join(rel);
         if crate::exclude::matches_untracked_exclude(repo, &full, &auto_excludes) {
@@ -379,10 +423,15 @@ async fn inspect(repo: &Path, policy: &crate::policy::SyncPolicy) -> Result<GitO
         });
         if oversized {
             excluded_paths.insert(rel.to_string_lossy().into_owned());
-        } else {
+        } else if comparison
+            .as_ref()
+            .and_then(|idx| matches_index(repo, rel, idx, &mut budget))
+            != Some(true)
+        {
             modified += 1;
         }
     }
+    drop(comparison);
     let mut staged = 0usize;
     for rel in &staged_paths {
         let full = repo.join(rel);

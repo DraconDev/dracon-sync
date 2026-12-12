@@ -630,25 +630,26 @@ fn updated_age(row: &Row, now: u64) -> String {
 
 fn push_cell(row: &Row, now: u64) -> (String, Color) {
     match &row.push {
-        Some(push) => (
-            format!(
-                "{} {}",
-                if push.succeeded { "OK" } else { "FAIL" },
-                compact_age(now.saturating_sub(push.attempted_at))
-            ),
-            if !push.succeeded {
-                RED_SEM
+        Some(push) => {
+            let (label, color) = if !push.succeeded {
+                ("FAIL", RED_SEM)
             } else if row
                 .git
                 .as_ref()
-                .and_then(|g| g.delta)
-                .is_some_and(|(ahead, _)| ahead > 0)
+                .is_some_and(model::GitObservation::is_aligned)
             {
-                GRAY_DIM
+                ("OK", POSITIVE)
             } else {
-                POSITIVE
-            },
-        ),
+                ("PAST", GRAY_DIM)
+            };
+            (
+                format!(
+                    "{label} {}",
+                    compact_age(now.saturating_sub(push.attempted_at))
+                ),
+                color,
+            )
+        }
         None => ("— unknown".into(), GRAY_DIM),
     }
 }
@@ -792,7 +793,7 @@ impl Col {
             Self::Excluded => "Excluded",
             Self::AheadBehind => "Ahead/Behind",
             Self::Updated => "Updated",
-            Self::Push => "Push",
+            Self::Push => "Last push",
             Self::Owner => "Owner",
             Self::Commits1h => "1h",
             Self::Commits6h => "6h",
@@ -1154,4 +1155,4 @@ fn draw_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
     );
 }
 
-const HELP: &str = "Read-only monitor · no key changes repositories or daemon state.\n\n↑/↓ or j/k  Select a repository\nEnter / d   Open or close full-screen selected details\nPgUp/PgDn   Page through repositories or scroll help/details\nHome / End  Select first / last repository\nr           Refresh now (one observation at a time)\n? / h       Toggle this expanded legend (a short legend is always shown)\nEsc         Back; q or Ctrl-C quits\n\nAhead/Behind: local commits ahead of / behind the tracked upstream (left/right of the slash); ?/? = unknown.\nUpdated: age of the HEAD commit; the default order is newest Updated first (the print report's order).\nQUEUED: observed admission wait, not a failed push. PENDING: work visible, no current queue evidence.\nWORKING/PUBLISHING: a fresh scheduler phase. BACKOFF: retrying later. BLOCKED: held by scheduler evidence. PAUSED: daemon paused.\n!: current review item. UNKNOWN: inspection or scheduler evidence missing.\nPush: last observed result and how long ago it happened, not a verdict on the current tip.\nModified counts are stat-based without filters; use --table for the detailed one-shot diagnosis.\nEvents are session observations, not a persistent audit log.\nUse repos --table or --json without a terminal.";
+const HELP: &str = "Read-only monitor · no key changes repositories or daemon state.\n\n↑/↓ or j/k  Select a repository\nEnter / d   Open or close full-screen selected details\nPgUp/PgDn   Page through repositories or scroll help/details\nHome / End  Select first / last repository\nr           Refresh now (one observation at a time)\n? / h       Toggle this expanded legend (a short legend is always shown)\nEsc         Back; q or Ctrl-C quits\n\nAhead/Behind: local commits ahead of / behind the tracked upstream (left/right of the slash); ?/? = unknown.\nUpdated: age of the HEAD commit; the default order is newest Updated first (the print report's order).\nQUEUED: observed admission wait, not a failed push. PENDING: work visible, no current queue evidence.\nWORKING/PUBLISHING: a fresh scheduler phase. BACKOFF: retrying later. BLOCKED: held by scheduler evidence. PAUSED: daemon paused.\n!: current review item. UNKNOWN: inspection or scheduler evidence missing.\nPAST: previous push succeeded, current alignment unconfirmed. Push: last observed result and how long ago it happened, not a verdict on the current tip.\nModified counts use bounded raw comparisons without filters; use --table for the detailed one-shot diagnosis.\nEvents are session observations, not a persistent audit log.\nUse repos --table or --json without a terminal.";

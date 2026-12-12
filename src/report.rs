@@ -1404,6 +1404,7 @@ async fn inspect_report_status(
         repo,
         crate::git::STATUS_INSPECTION_BUDGET,
         watched,
+        false,
         |x, y, submodule_dirt, path| {
             if submodule_dirt {
                 out.unchanged_gitlink += 1;

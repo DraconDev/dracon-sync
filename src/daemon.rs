@@ -555,6 +555,14 @@ pub(crate) async fn inspect_worktree_status(
     repo: &Path,
     watched: &BTreeSet<PathBuf>,
 ) -> Result<StatusSnapshot> {
+    inspect_status_snapshot(repo, watched, false).await
+}
+
+async fn inspect_status_snapshot(
+    repo: &Path,
+    watched: &BTreeSet<PathBuf>,
+    refresh_cache: bool,
+) -> Result<StatusSnapshot> {
     use dracon_git::types::{DiffFile, FileStatus};
 
     let mut entries = Vec::new();
@@ -563,6 +571,7 @@ pub(crate) async fn inspect_worktree_status(
         repo,
         crate::git::STATUS_INSPECTION_BUDGET,
         watched,
+        refresh_cache,
         |x, y, submodule_dirt, path| {
             if submodule_dirt || y == b'.' {
                 return;
@@ -9622,7 +9631,8 @@ pub(crate) async fn run_daemon(
                 probe_admitted.insert(repo.clone(), now);
                 let status_coverage = Arc::clone(&status_coverage);
                 let status_handle = tokio::spawn(async move {
-                    let outcome = inspect_worktree_status(&repo_for_status, &status_coverage).await;
+                    let outcome =
+                        inspect_status_snapshot(&repo_for_status, &status_coverage, true).await;
                     (repo_for_status, outcome)
                 });
                 // v0.113.85: retain the abort handle so the wedge

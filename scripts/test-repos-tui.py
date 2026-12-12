@@ -105,6 +105,7 @@ def run(binary):
         for path in (home, watched, state):
             path.mkdir()
         env = dict(os.environ)
+        env.pop("NO_COLOR", None)  # This fixture asserts truecolor output.
         for name in list(env):
             if name.startswith(("GIT_", "DRACON_SYNC_")):
                 env.pop(name)

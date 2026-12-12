@@ -20,7 +20,7 @@ pub(crate) const STATUS_INSPECTION_BUDGET: Duration = Duration::from_secs(120);
 
 #[cfg(test)]
 pub(crate) async fn inspect_status(repo: &Path, budget: Duration) -> Result<RepoStatus> {
-    inspect_status_inner(repo, budget, None, |_, _, _, _| {}).await
+    inspect_status_inner(repo, budget, None, false, |_, _, _, _| {}).await
 }
 
 #[cfg(test)]
@@ -32,7 +32,7 @@ async fn inspect_status_with_coverage(
     if watched.is_empty() {
         return inspect_status(repo, budget).await;
     }
-    inspect_status_inner(repo, budget, Some(watched), |_, _, _, _| {}).await
+    inspect_status_inner(repo, budget, Some(watched), false, |_, _, _, _| {}).await
 }
 
 /// Skip recursive child dirt checks when every indexed gitlink is independently
@@ -41,6 +41,7 @@ pub(crate) async fn inspect_status_with_entries(
     repo: &Path,
     budget: Duration,
     watched: &BTreeSet<PathBuf>,
+    refresh_cache: bool,
     entry: impl FnMut(u8, u8, bool, &Path),
 ) -> Result<RepoStatus> {
     let mut entry = entry;
@@ -48,6 +49,7 @@ pub(crate) async fn inspect_status_with_entries(
         repo,
         budget,
         Some(watched).filter(|paths| !paths.is_empty()),
+        refresh_cache,
         |x, y, submodule_dirt, path| {
             #[cfg(unix)]
             let path = Path::new(std::ffi::OsStr::from_bytes(path));
@@ -118,6 +120,7 @@ async fn inspect_status_inner(
     repo: &Path,
     budget: Duration,
     watched: Option<&BTreeSet<PathBuf>>,
+    refresh_cache: bool,
     entry: impl FnMut(u8, u8, bool, &[u8]),
 ) -> Result<RepoStatus> {
     tokio::time::timeout(budget, async {
@@ -150,8 +153,10 @@ async fn inspect_status_inner(
         } else {
             None
         };
+        // Only the background scheduler may let Git persist verified stat
+        // data. Otherwise every pass re-filters all cold epoch entries.
+        // Git skips this optional write if another writer owns index.lock.
         let mut args = vec![
-                "--no-optional-locks",
                 // A service task limit includes push-hook workers too. Do not
                 // fan out index/preload threads for each of four inspections.
                 "-c",
@@ -164,6 +169,9 @@ async fn inspect_status_inner(
                 "-z",
                 "--untracked-files=all",
         ];
+        if !refresh_cache {
+            args.insert(0, "--no-optional-locks");
+        }
         if covered_gitlinks.is_some() {
             args.push("--ignore-submodules=dirty");
         }
