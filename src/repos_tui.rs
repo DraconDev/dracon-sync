@@ -853,13 +853,22 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
     let current = app.view.scheduler_current(now);
     let cols = table_columns(area.width);
     app.page_rows = usize::from(area.height.saturating_sub(3));
-    let headers: Vec<Cell> = cols.iter().map(|col| {
-        let line = Line::from(col.header());
-        Cell::from(match col {
-            Col::Modified | Col::Staged | Col::Untracked | Col::Excluded | Col::Commits1h | Col::Commits6h | Col::Commits24h => line.right_aligned(),
-            _ => line,
+    let headers: Vec<Cell> = cols
+        .iter()
+        .map(|col| {
+            let line = Line::from(col.header());
+            Cell::from(match col {
+                Col::Modified
+                | Col::Staged
+                | Col::Untracked
+                | Col::Excluded
+                | Col::Commits1h
+                | Col::Commits6h
+                | Col::Commits24h => line.right_aligned(),
+                _ => line,
+            })
         })
-    }).collect();
+        .collect();
     let widths: Vec<Constraint> = cols.iter().map(|col| col.constraint()).collect();
     let header = TableRow::new(headers)
         .style(colored_style(TEAL).add_modifier(Modifier::BOLD))

@@ -184,6 +184,33 @@ fn monitor_is_full_width_dark_teal_table_with_visible_legend() {
 }
 
 #[test]
+fn monitor_pages_by_visible_rows_and_clamps_selection() {
+    let mut app = App::default();
+    let rows = (0..43)
+        .map(|i| row(&format!("/repo{i}"), State::Clean, "a", None))
+        .collect();
+    app.apply(snapshot(rows), &Options::default());
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 34)).unwrap();
+    terminal.draw(|f| draw(f, &mut app, false)).unwrap();
+    for (code, expected) in [
+        (KeyCode::Home, 0),
+        (KeyCode::PageDown, 21),
+        (KeyCode::End, 42),
+        (KeyCode::PageDown, 42),
+        (KeyCode::PageUp, 21),
+        (KeyCode::Home, 0),
+        (KeyCode::PageUp, 0),
+    ] {
+        assert!(!app.key(KeyEvent::new(code, KeyModifiers::NONE)));
+        assert_eq!(app.table.selected(), Some(expected));
+        assert_eq!(
+            app.selected.as_ref(),
+            Some(&app.view.rows[app.shown[expected]].path)
+        );
+    }
+}
+
+#[test]
 fn rows_sort_by_updated_descending_and_updated_age_matches() {
     let mut older = row("/old", State::Clean, "a", None);
     older.git.as_mut().unwrap().committed_at = 100;
