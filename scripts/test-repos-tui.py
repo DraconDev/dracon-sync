@@ -2,6 +2,7 @@
 """Exercise the actual repos command through a Unix PTY with isolated state."""
 import errno
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -72,6 +73,7 @@ def main_smoke(child, key, wait_text, resize, raw):
     wait_text(b"fixture-repository")
     wait_text(b"agedspools")
     wait_text(b"QUEUED")
+    wait_text(b"PAST")
     wait_text(b"Repository")
     wait_text(b"Updated")
     wait_text(b"Legend")
@@ -142,7 +144,10 @@ def run(binary):
         scheduler.write_text(json.dumps(dict(version=1, written_at=int(time.time()), mode="running",
              memory_admission_held=False, repos={str(repo): dict(phase="queued", execution_secs=None,
              retry_secs=None, dirty_secs=24, eligible=True, admitted_secs=10, publication_phase="queued", publication_secs=9)})))
-        before = {p: p.read_bytes() for p in [freeze, scheduler, repo / ".git/index", repo / ".git/refs/heads/main", repo / "book.txt", repo / "new.txt"]}
+        history = scheduler.parent / "push-history" / (hashlib.sha256(os.fsencode(repo)).hexdigest() + ".json")
+        history.parent.mkdir()
+        history.write_text(json.dumps(dict(version=1, repo=str(repo), attempted_at=int(time.time()) - 60, succeeded=True)))
+        before = {p: p.read_bytes() for p in [freeze, history, scheduler, repo / ".git/index", repo / ".git/refs/heads/main", repo / "book.txt", repo / "new.txt"]}
         command = [binary, "repos"]
 
         def exercise(child, key, wait_text, resize, raw):
