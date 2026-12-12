@@ -1030,6 +1030,24 @@ async fn an_intrinsic_refusal_is_not_retried_when_published_state_moves() {
 }
 
 #[tokio::test]
+async fn moving_remote_tips_do_not_starve_later_spools() {
+    let f = fixture("moving-tips");
+    let blob = dangling_blob(&f.repo, b"private\n");
+    drop_packs(&f.spool);
+    pack(&f.repo, &f.spool, "retained", &blob);
+    seal(&f.spool);
+    backdate(&f.spool);
+    let newer = sibling_redundant_spool(&f, "later-published");
+    assert_eq!(reap_one(&f.repo).await, 0);
+    git(&f.repo, &["update-ref", "refs/remotes/origin/side", "HEAD"]);
+    let changed = published_fingerprint(&f.repo, 30).await.unwrap();
+    assert!(!refusal_still_holds(&f.spool, &changed));
+    assert_eq!(reap_one(&f.repo).await, 1);
+    assert!(!newer.exists());
+    assert!(f.spool.exists());
+}
+
+#[tokio::test]
 async fn a_not_yet_published_refusal_is_retried_once_it_is_published() {
     let f = fixture("published-memo");
     // The index matches published state; the pack holds one extra object

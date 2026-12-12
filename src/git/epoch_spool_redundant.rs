@@ -216,6 +216,24 @@ fn remember_refusal(spool: &Path, error: &anyhow::Error, fingerprint: &str) -> b
     true
 }
 
+// Ref tips can advance between every pair of passes. A fresh fingerprint
+// invalidates publication refusals, but must not reset scan progress. Keep
+// the next candidate, not a numeric offset into a shrinking directory.
+// This hint changes only proof order; it never authorizes removal.
+static NEXT_SPOOL: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn resume_scan(gitdir: &Path, candidates: &mut [PathBuf]) {
+    let next = NEXT_SPOOL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(gitdir);
+    if let Some(start) = next.and_then(|next| candidates.iter().position(|p| p == &next)) {
+        candidates.rotate_left(start);
+    }
+}
+
 /// Drop memo entries for spools of this git dir that no longer exist, so the
 /// memo stays bounded by the live spool population.
 fn forget_vanished(gitdir: &Path, present: &BTreeSet<PathBuf>) {
@@ -1606,12 +1624,15 @@ async fn reap_limited(
             return;
         };
         let scan_dir = gitdir.clone();
-        let candidates =
+        let mut candidates =
             tokio::task::spawn_blocking(move || super::spool_candidates(&scan_dir, floor))
                 .await
                 .unwrap_or_default();
         let present: BTreeSet<PathBuf> = candidates.iter().cloned().collect();
         forget_vanished(&gitdir, &present);
+        if apply {
+            resume_scan(&gitdir, &mut candidates);
+        }
         if candidates.is_empty() {
             return;
         }
@@ -1680,6 +1701,15 @@ async fn reap_limited(
                 break;
             }
             examined += 1;
+            if apply {
+                // Advance before awaiting: a timed-out proof must not pin the scan.
+                let mut cursor = NEXT_SPOOL.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(next) = candidates.get(examined) {
+                    cursor.insert(gitdir.clone(), next.clone());
+                } else {
+                    cursor.remove(&gitdir);
+                }
+            }
             match remove_if_redundant(
                 repo,
                 &gitdir,
