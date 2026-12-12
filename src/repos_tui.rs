@@ -855,10 +855,7 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
     app.page_rows = usize::from(area.height.saturating_sub(3));
     let headers: Vec<Cell> = cols
         .iter()
-        .map(|col| {
-            let cell = Cell::from(col.header());
-            cell
-        })
+        .map(|col| Cell::from(col.header()))
         .collect();
     let widths: Vec<Constraint> = cols.iter().map(|col| col.constraint()).collect();
     let header = TableRow::new(headers)
