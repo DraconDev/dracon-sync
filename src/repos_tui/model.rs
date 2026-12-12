@@ -648,6 +648,12 @@ pub(super) fn activity(
     if blocked {
         return (Blocked, "operator review", None);
     }
+    // Scheduler admission evidence can briefly contain fleet-wide queued
+    // entries during a memory hold. A repository whose inspected Git state is
+    // fully aligned has no work waiting for admission and must remain CLEAN.
+    if git.is_some_and(GitObservation::is_aligned) {
+        return (Clean, "aligned with local upstream ref", None);
+    }
     if let Some(ev) = evidence {
         if ev.publication_phase == Some(Phase::Pushing) {
             return (Publishing, "publishing", ev.publication_secs);

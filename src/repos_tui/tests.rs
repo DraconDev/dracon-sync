@@ -274,3 +274,23 @@ fn stale_queue_evidence_returns_to_pending() {
     assert_eq!(phase, "dispatch queue evidence stale");
     assert_eq!(age, None);
 }
+
+#[test]
+fn queued_scheduler_evidence_cannot_override_aligned_git_state() {
+    let git = Some(model::GitObservation {
+        delta: Some((0, 0)),
+        ..Default::default()
+    });
+    let evidence = crate::daemon::scheduler_evidence::RepoEvidence {
+        phase: Some(crate::daemon::scheduler_evidence::Phase::Queued),
+        admitted_secs: Some(1),
+        publication_phase: Some(crate::daemon::scheduler_evidence::Phase::Queued),
+        publication_secs: Some(1),
+        eligible: false,
+        ..Default::default()
+    };
+    let (state, phase, age) = model::activity(git.as_ref(), Some(&evidence), "running", false);
+    assert_eq!(state, State::Clean);
+    assert_eq!(phase, "aligned with local upstream ref");
+    assert_eq!(age, None);
+}
