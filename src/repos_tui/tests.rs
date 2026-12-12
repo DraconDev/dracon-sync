@@ -256,3 +256,21 @@ fn historical_success_is_neutral_for_ahead_dirty_and_unknown_rows() {
     r.push.as_mut().unwrap().succeeded = false;
     assert_eq!(push_cell(&r, 100).1, RED_SEM);
 }
+
+#[test]
+fn stale_queue_evidence_returns_to_pending() {
+    let git = Some(model::GitObservation {
+        delta: Some((1, 0)),
+        ..Default::default()
+    });
+    let evidence = crate::daemon::scheduler_evidence::RepoEvidence {
+        phase: Some(crate::daemon::scheduler_evidence::Phase::Queued),
+        admitted_secs: Some(601),
+        eligible: true,
+        ..Default::default()
+    };
+    let (state, phase, age) = model::activity(&git, Some(&evidence), "running", false);
+    assert_eq!(state, State::Pending);
+    assert_eq!(phase, "dispatch queue evidence stale");
+    assert_eq!(age, None);
+}

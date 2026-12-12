@@ -638,7 +638,7 @@ async fn inspect(repo: &Path, policy: &crate::policy::SyncPolicy) -> Result<GitO
     Ok(observed)
 }
 
-fn activity(
+pub(super) fn activity(
     git: Option<&GitObservation>,
     evidence: Option<&RepoEvidence>,
     mode: &str,
@@ -663,10 +663,18 @@ fn activity(
             return (Queued, "waiting for memory", Some(age));
         }
         if ev.publication_phase == Some(Phase::Queued) {
-            return (Queued, "publication admission", ev.publication_secs);
+            if let Some(age) = ev.publication_secs.filter(|age| *age <= 600) {
+                return (Queued, "publication admission", Some(age));
+            }
+            return (Pending, "publication queue evidence stale", None);
         }
         match ev.phase {
-            Some(Phase::Queued) => return (Queued, "dispatch admission", ev.admitted_secs),
+            Some(Phase::Queued) => {
+                if let Some(age) = ev.admitted_secs.filter(|age| *age <= 600) {
+                    return (Queued, "dispatch admission", Some(age));
+                }
+                return (Pending, "dispatch queue evidence stale", None);
+            }
             Some(Phase::Retrying) => return (Retrying, "retry backoff", None),
             Some(Phase::Blocked) => return (Blocked, "scheduler blocked", None),
             _ => {}

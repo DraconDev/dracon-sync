@@ -734,6 +734,24 @@ fn owner_cell(row: &Row) -> String {
     }
 }
 
+fn owner_color(row: &Row) -> Color {
+    const OWNER_COLORS: [Color; 6] = [
+        Color::Rgb(45, 212, 191),
+        Color::Rgb(96, 165, 250),
+        Color::Rgb(192, 132, 252),
+        Color::Rgb(251, 146, 60),
+        Color::Rgb(244, 114, 182),
+        Color::Rgb(163, 230, 53),
+    ];
+    let Some(owner) = row.git.as_ref().and_then(|git| git.owner.as_deref()) else {
+        return GRAY_DIM;
+    };
+    let hash = owner.bytes().fold(0usize, |hash, byte| {
+        hash.wrapping_mul(31).wrapping_add(byte as usize)
+    });
+    OWNER_COLORS[hash % OWNER_COLORS.len()]
+}
+
 fn repository_label(row: &Row, full_path: bool) -> String {
     let base = if full_path {
         row.path.to_string_lossy().into_owned()
@@ -939,7 +957,9 @@ fn draw_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, full_path: bool)
                             Cell::from(text).style(colored_style(color))
                         }
                     }
-                    Col::Owner => Cell::from(owner_cell(row)).style(colored_style(TEAL)),
+                    Col::Owner => {
+                        Cell::from(owner_cell(row)).style(colored_style(owner_color(row)))
+                    }
                     Col::Commits1h => pulse_cell(git.map(|g| g.commits[0])),
                     Col::Commits6h => pulse_cell(git.map(|g| g.commits[1])),
                     Col::Commits24h => pulse_cell(git.map(|g| g.commits[2])),
