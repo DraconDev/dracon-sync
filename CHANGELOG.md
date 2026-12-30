@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > is the canonical record.
 
 ## [Unreleased]
+## [0.115.1] - 2026-12-30
 
 ### Fixed
 - A repository with more than 100 pending deletions no longer stops committing when one tracked file or symlink has been replaced by a directory. Git reports that path as deleted, but the bulk deletion's absence check refused the whole batch on every cycle, which also held back all other changes. Such paths are now left out of the bulk batch and removed from the index by the ordinary batch; the directory on disk is untouched.
