@@ -4364,6 +4364,9 @@ async fn stage_commit_and_push(
             let bulk_limit = policy.captured_deletion_limit().min(SyncPolicy::MAX_BULK_DELETIONS);
             let missing: Vec<_> = to_stage.iter()
                 .filter(|entry| baseline.can_bulk_delete(entry))
+                // One tracked path replaced by a directory is reported as deleted
+                // forever; admitting it would refuse the whole batch every cycle.
+                .filter(|entry| staged_epoch::provably_absent(repo, &entry.path))
                 .take(bulk_limit)
                 .collect();
             let bulk_ready = missing.len() >= BULK_DELETE_MIN;
@@ -4390,6 +4393,10 @@ async fn stage_commit_and_push(
             let (gitlink_entries, regular_entries): (Vec<_>, Vec<_>) = to_stage.iter()
                 .filter(|entry| !yield_to_content || entry.status != dracon_git::types::FileStatus::Deleted)
                 .partition(|entry| baseline.is_gitlink(&entry.path));
+            let replaced: BTreeSet<String> = regular_entries.iter()
+                .map(|entry| entry.path.to_string_lossy().into_owned())
+                .filter(|path| baseline.replaced_by_directory(repo, path))
+                .collect();
             let staging = staged_epoch::Staging::new(repo, baseline).await?
                 .with_large_candidates(to_restore);
 
@@ -4453,6 +4460,9 @@ async fn stage_commit_and_push(
                 (regular_paths, gitlink_paths)
             };
 
+            let (replaced, regular_paths): (Vec<_>, Vec<_>) = regular_paths
+                .into_iter()
+                .partition(|p| replaced.contains(p));
             let (existing, missing): (Vec<_>, Vec<_>) = regular_paths
                 .into_iter()
                 .partition(|p| repo.join(p).exists());
@@ -4531,6 +4541,20 @@ async fn stage_commit_and_push(
                     &args,
                     policy.stage_op_timeout_secs,
                     "epoch missing",
+                    Some(staging.index()),
+                )
+                .await?;
+            }
+            if !replaced.is_empty() && !dry_run {
+                // `--force-remove` drops exactly these entries. A pathspec
+                // removal would also match files staged below the directory.
+                let mut args = vec!["update-index", "--force-remove", "--"];
+                args.extend(replaced.iter().map(String::as_str));
+                staged_epoch::run_index_git(
+                    repo,
+                    &args,
+                    policy.stage_op_timeout_secs,
+                    "epoch replaced by directory",
                     Some(staging.index()),
                 )
                 .await?;
@@ -13514,6 +13538,48 @@ trusted_authors = ["test"]
         assert_eq!(bulk_fixture_delta(&repo), (220, 0, 0));
         bulk_fixture_sync(&repo, &policy).await.unwrap();
         assert_eq!(bulk_fixture_delta(&repo), (0, 21, 0));
+    }
+
+    // 2026-12-30: a tracked `.svelte-kit` symlink replaced by the real, ignored
+    // build directory refused every bulk epoch, so dracon-platform stopped
+    // committing for 17 hours.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bulk_deletion_is_not_blocked_by_tracked_path_replaced_by_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, policy) = bulk_deletion_fixture(&tmp, 150);
+        std::fs::write(repo.join(".gitignore"), b"kit/\n").unwrap();
+        std::os::unix::fs::symlink("kit-dev", repo.join("kit")).unwrap();
+        std::fs::write(repo.join("plain"), b"was a file\n").unwrap();
+        for args in [
+            &["add", "--", ".gitignore", "kit", "plain"][..],
+            &["commit", "-q", "-m", "tracked paths"][..],
+        ] {
+            assert!(git_cmd(&repo, args).status.success());
+        }
+        for (dir, file) in [("kit", "output.js"), ("plain", "child.txt")] {
+            std::fs::remove_file(repo.join(dir)).unwrap();
+            std::fs::create_dir(repo.join(dir)).unwrap();
+            std::fs::write(repo.join(dir).join(file), b"payload\n").unwrap();
+        }
+        std::fs::write(repo.join("keep.txt"), b"edited\n").unwrap();
+
+        bulk_fixture_sync(&repo, &policy).await.unwrap();
+        assert_eq!(bulk_fixture_delta(&repo), (150, 0, 0));
+        for _ in 0..2 {
+            bulk_fixture_sync(&repo, &policy).await.unwrap();
+        }
+        let tree = git_cmd(&repo, &["ls-tree", "-r", "--name-only", "HEAD"]).stdout;
+        assert_eq!(
+            String::from_utf8(tree).unwrap(),
+            ".gitignore\nkeep.txt\nplain/child.txt\n"
+        );
+        assert_eq!(
+            git_cmd(&repo, &["show", "HEAD:keep.txt"]).stdout,
+            b"edited\n"
+        );
+        assert!(repo.join("kit/output.js").is_file());
+        assert!(git_cmd(&repo, &["status", "--porcelain"]).stdout.is_empty());
     }
 
     #[test]

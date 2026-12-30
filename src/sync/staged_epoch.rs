@@ -52,6 +52,11 @@ impl std::fmt::Display for EpochConflict {
 }
 impl std::error::Error for EpochConflict {}
 
+pub(super) fn provably_absent(repo: &Path, path: &Path) -> bool {
+    std::fs::symlink_metadata(repo.join(path))
+        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+}
+
 pub(super) fn is_conflict(error: &anyhow::Error) -> bool {
     error.is::<EpochConflict>()
 }
@@ -245,6 +250,17 @@ impl Epoch {
                 .entries
                 .get(entry.path.as_os_str().as_encoded_bytes())
                 .is_some_and(|entry| matches!(entry.mode, 0o100644 | 0o100755 | 0o120000))
+    }
+
+    /// Git reports a tracked file as deleted when a directory now occupies its
+    /// path. The entry is gone, but the path is not absent, so it needs an
+    /// index-only removal instead of `git add` or the bulk absence proof.
+    pub(super) fn replaced_by_directory(&self, repo: &Path, path: &str) -> bool {
+        self.snapshot
+            .entries
+            .get(path.as_bytes())
+            .is_some_and(|entry| matches!(entry.mode, 0o100644 | 0o100755 | 0o120000))
+            && std::fs::symlink_metadata(repo.join(path)).is_ok_and(|meta| meta.is_dir())
     }
 
     pub(super) async fn follows_bulk_deletion(&self, repo: &Path) -> Result<bool> {
@@ -1406,8 +1422,7 @@ impl Staging {
                     // lstat distinguishes a returning dangling symlink from
                     // absence; permission/I/O failures are not deletions.
                     ensure!(
-                        std::fs::symlink_metadata(repo.join(&entry.path))
-                            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound),
+                        provably_absent(repo, &entry.path),
                         EpochConflict::DeletionPathReturned
                     );
                 }
