@@ -226,3 +226,7 @@ future commits. Shrinking existing Git history requires a separate migration.
 - [Security policy](https://github.com/DraconDev/dracon-sync/blob/main/SECURITY.md)
 
 Licensed under [MIT](https://github.com/DraconDev/dracon-sync/blob/main/LICENSE).
+
+---
+
+More Rust crates and tools by Dracon: [dracon.uk/crates](https://dracon.uk/crates)
