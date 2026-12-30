@@ -34,7 +34,7 @@ enum EpochConflict {
     LockReplaced,
     ReferenceChanged,
     IndexChanged,
-    DeletionPathReturned,
+    DeletionPathReturned(PathBuf),
 }
 
 impl std::fmt::Display for EpochConflict {
@@ -46,7 +46,13 @@ impl std::fmt::Display for EpochConflict {
             Self::IndexChanged => {
                 "epoch index or parent changed; actual staged/worktree data retained"
             }
-            Self::DeletionPathReturned => "bulk deletion path no longer provably absent",
+            Self::DeletionPathReturned(path) => {
+                return write!(
+                    f,
+                    "bulk deletion path no longer provably absent: {}",
+                    path.display()
+                )
+            }
         })
     }
 }
@@ -1423,7 +1429,7 @@ impl Staging {
                     // absence; permission/I/O failures are not deletions.
                     ensure!(
                         provably_absent(repo, &entry.path),
-                        EpochConflict::DeletionPathReturned
+                        EpochConflict::DeletionPathReturned(entry.path.clone())
                     );
                 }
             }

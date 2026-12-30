@@ -268,6 +268,9 @@ impl Snapshot {
     }
 }
 
+/// How long a repo must stay refused before it is reported and alerted as blocked.
+pub(super) const SUSTAINED_BLOCK: std::time::Duration = std::time::Duration::from_secs(1800);
+
 pub(super) struct Inputs<'a> {
     pub activity: &'a HashMap<PathBuf, RepoActivity>,
     pub eligible: &'a HashSet<PathBuf>,
@@ -355,6 +358,15 @@ pub(super) fn build(inputs: Inputs<'_>, now: Instant, written_at: u64) -> Snapsh
             .admitted
             .get(path)
             .map(|since| now.saturating_duration_since(*since).as_secs());
+        // A repo refused for this long is blocked, even while a retry is
+        // looking at it again. Real commits and pushes still show as such.
+        if matches!(row.phase, Some(Phase::Working | Phase::Inspecting))
+            && activity
+                .and_then(|a| a.blocked_since)
+                .is_some_and(|since| now.saturating_duration_since(since) >= SUSTAINED_BLOCK)
+        {
+            row.phase = Some(Phase::Blocked);
+        }
         // Actual ownership wins over old cooldowns, followed by known gates.
         if row.phase.is_none() {
             row.phase = if inputs.maintenance.contains(path) {
@@ -580,6 +592,51 @@ mod tests {
         let mut sorted = keys.clone();
         sorted.sort();
         assert_eq!(keys, sorted);
+    }
+
+    #[test]
+    fn retrying_a_long_blocked_repo_still_reports_blocked() {
+        let now = Instant::now();
+        let repo = PathBuf::from("long-blocked-retry");
+        let phase_after = |blocked_secs: u64| {
+            let activity = HashMap::from([(
+                repo.clone(),
+                RepoActivity {
+                    fingerprint: String::new(),
+                    changed_at: now,
+                    dirty_since: None,
+                    ahead_since: None,
+                    ahead_count: 0,
+                    behind_since: None,
+                    mirror_consecutive_fails: HashMap::new(),
+                    failure_count: 0,
+                    remote_failures: HashMap::new(),
+                    ownership: None,
+                    ownership_at: None,
+                    blocked_since: Some(now - std::time::Duration::from_secs(blocked_secs)),
+                    unowned_since: None,
+                },
+            )]);
+            let mut recovery = SyncRecovery::default();
+            recovery.reserve(&repo).set(now).unwrap();
+            build(
+                Inputs {
+                    activity: &activity,
+                    eligible: &HashSet::new(),
+                    probes: &HashSet::new(),
+                    maintenance: &HashSet::new(),
+                    retries: &[],
+                    recovery: &recovery,
+                    admitted: &HashMap::new(),
+                },
+                now,
+                100,
+            )
+            .repos[&repo]
+                .phase
+        };
+        assert_eq!(phase_after(60), Some(Phase::Working));
+        assert_eq!(phase_after(1800), Some(Phase::Blocked));
     }
 
     #[test]

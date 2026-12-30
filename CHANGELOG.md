@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - A repository with more than 100 pending deletions no longer stops committing when one tracked file or symlink has been replaced by a directory. Git reports that path as deleted, but the bulk deletion's absence check refused the whole batch on every cycle, which also held back all other changes. Such paths are now left out of the bulk batch and removed from the index by the ordinary batch; the directory on disk is untouched.
+- A repository that has been refused for 30 minutes now stays "blocked" in `repos` and the web console while a retry is running, instead of flipping back to "working".
+- The "Sync Blocked" alert now states the last refusal, and a bulk deletion refusal names the path that caused it. Previously the alert always suggested a merge or ownership problem.
+
+### Security
+- Updated `libgit2-sys` to 0.18.9 and `zbus` to 5.19.2 (RUSTSEC-2026-0731, RUSTSEC-2026-0724).
 
 ## [0.115.0] - 2026-12-25
 

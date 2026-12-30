@@ -11186,7 +11186,7 @@ pub(crate) async fn run_daemon(
         const STUCK_BEHIND_THRESHOLD: Duration = Duration::from_secs(1800); // 30 min
         const MIRROR_DEGRADED_THRESHOLD: usize = 3; // 3 consecutive fails
                                                     // ADDED 2026-07-22 (v0.112.37): sustained needs-human states.
-        const BLOCKED_NOTIFY_THRESHOLD: Duration = Duration::from_secs(1800); // 30 min
+        const BLOCKED_NOTIFY_THRESHOLD: Duration = scheduler_evidence::SUSTAINED_BLOCK;
         const UNOWNED_NOTIFY_THRESHOLD: Duration = Duration::from_secs(900); // 15 min
 
         for (repo, entry) in &activity {
@@ -11473,7 +11473,10 @@ pub(crate) async fn run_daemon(
                     crate::report::record_sync_alert(
                         repo,
                         "Sync Blocked (>30 min)",
-                        "blocked by a guard or needs manual intervention (merge/rebase in progress, or ownership/identity check) — run: dracon-sync repos -s",
+                        &match crate::sync::last_deferral(repo) {
+                            Some(reason) => format!("nothing is being committed; last refusal: {reason}"),
+                            None => "blocked by a guard or needs manual intervention (merge/rebase in progress, or ownership/identity check) — run: dracon-sync repos -s".to_string(),
+                        },
                     );
                 }
             }

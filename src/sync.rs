@@ -4324,6 +4324,30 @@ fn select_regular_batch(
 
 const BULK_DELETE_MIN: usize = 101;
 
+/// Why each repository's latest staging pass was deferred, so a sustained-block
+/// alert can state the cause. Cleared by the next pass that stages cleanly.
+fn deferrals() -> &'static std::sync::Mutex<HashMap<PathBuf, String>> {
+    static DEFERRALS: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, String>>> =
+        std::sync::OnceLock::new();
+    DEFERRALS.get_or_init(Default::default)
+}
+
+fn note_deferral(repo: &Path, error: &anyhow::Error) {
+    if let Ok(mut map) = deferrals().lock() {
+        map.insert(repo.to_path_buf(), error.root_cause().to_string());
+    }
+}
+
+fn clear_deferral(repo: &Path) {
+    if let Ok(mut map) = deferrals().lock() {
+        map.remove(repo);
+    }
+}
+
+pub(crate) fn last_deferral(repo: &Path) -> Option<String> {
+    deferrals().lock().ok()?.get(repo).cloned()
+}
+
 async fn stage_commit_and_push(
     svc: &GitService,
     ctx: &mut SyncContext<'_>,
@@ -4380,8 +4404,12 @@ async fn stage_commit_and_push(
                     .finish_bulk_deletion(repo, policy, ctx.excluded_dir_names, &missing, dry_run)
                     .await
                 {
-                    Ok(epoch) => Ok(Some(epoch)),
+                    Ok(epoch) => {
+                        clear_deferral(repo);
+                        Ok(Some(epoch))
+                    }
                     Err(error) if staged_epoch::is_conflict(&error) => {
+                        note_deferral(repo, &error);
                         eprintln!("⏳ {} bulk deletion deferred; concurrent intent retained: {error:#}", repo.display());
                         Ok(None)
                     }
@@ -4569,8 +4597,12 @@ async fn stage_commit_and_push(
                 )
                 .await
             {
-                Ok(epoch) => Ok(Some(epoch)),
+                Ok(epoch) => {
+                    clear_deferral(repo);
+                    Ok(Some(epoch))
+                }
                 Err(error) if staged_epoch::is_conflict(&error) => {
+                    note_deferral(repo, &error);
                     eprintln!(
                         "⏳ {} private staging deferred; concurrent intent retained: {error:#}",
                         repo.display()
@@ -13580,6 +13612,17 @@ trusted_authors = ["test"]
         );
         assert!(repo.join("kit/output.js").is_file());
         assert!(git_cmd(&repo, &["status", "--porcelain"]).stdout.is_empty());
+    }
+
+    #[test]
+    fn deferral_reason_is_kept_until_staging_succeeds() {
+        let repo = Path::new("/fixture/deferral-reason");
+        assert_eq!(last_deferral(repo), None);
+        let error = anyhow::anyhow!("path came back: a/b").context("private staging retained");
+        note_deferral(repo, &error);
+        assert_eq!(last_deferral(repo).as_deref(), Some("path came back: a/b"));
+        clear_deferral(repo);
+        assert_eq!(last_deferral(repo), None);
     }
 
     #[test]
